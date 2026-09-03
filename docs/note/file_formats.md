@@ -77,15 +77,21 @@ close(11)
 
 ### 自旋轨道耦合处理
 
-当 `is_SO == 1` 时，文件中每个 G 向量实际上包含自旋向上和向下两个分量，因此**有效 G 向量数量需要除以 2**。这会影响以下量：
+当 `is_SO == 1` 时，文件中的 G 计数把两个自旋分量都算了进去，因此**有效 G 向量数量需要除以 2**。这会影响以下量：
 
-- **`mg_nx`**：单节点最大 G 向量数需要除以 2
 - **`ngtotnod(inode, kpt)`**：每个节点在每个 k 点上的 G 向量数需要除以 2
+- **`mg_nx`**：**不需要除以 2**——它仍是每个 record 的容量（`double` 个数），record 会补零填充到 `mg_nx`
+
+**已验证的真实布局**（基于 `test/data_nonscf/_SOC.GKK`，逐位核对）：
+
+1. 每个 record（`gkk`/`gkk_x`/`gkk_y`/`gkk_z` 各一个）内，G 列表被**完整存储了两遍**：前 `ng` 个与后 `ng` 个逐位相同（`ng` 为除以 2 后的有效 G 数）
+2. `[2ng .. mg_nx)` 区间为全零填充
+3. 读取时只取每个 record 的前 `ng` 个数据，即可自动丢弃重复的一半
 
 **处理原则**：
-1. 读取元数据头后立即将 `mg_nx /= 2`
+1. `mg_nx` 保持原值，不做任何除法
 2. 读取 `ngtotnod` 数组后，对每个元素执行 `ngtotnod /= 2`
-3. 后续按调整后的 `ngtotnod` 读取每个 record 中的 `gkk*` 数据
+3. 后续按调整后的 `ngtotnod` 读取每个 record 的前 `ngtotnod` 个数据（record 余下部分为重复 + 零填充）
 
 这样做之后，后续读取 `OUT.WG` 时也应使用同样的 `ngtotnod`（已除以 2），以保证波函数系数与 G 向量一一对应。
 
@@ -160,12 +166,17 @@ close(11)
 
 当 `is_SO == 1` 时：
 
-1. **`ngtotnod`** 需要除以 2（同 OUT.GKK）
-2. 每个波函数 record 包含 **两个连续存储的 `complex*16` 数组**，长度各为 `ngtotnod`：
-   - 前半部分：`ug_up` — 自旋向上分量
-   - 后半部分：`ug_down` — 自旋向下分量
+1. **`ngtotnod`** 需要除以 2（同 OUT.GKK）；**`mg_nx` 不需要除以 2**——它仍是 record 的容量（`complex*16` 个数）
+2. 每个波函数 record 的**开头**依次连续存储两个 `complex*16` 数组，长度各为除以 2 后的 `ngtotnod`：
+   - `[0 .. ng)`：`ug_up` — 自旋向上分量
+   - `[ng .. 2ng)`：`ug_down` — 自旋向下分量，**紧跟 `ug_up`**，两者之间没有间隙
+3. `[2ng .. mg_nx)` 为全零填充
 
-> 因此读取一个 band 数据时，若 `is_SO == 1`，record 的总长度为 `2 × ngtotnod × sizeof(complex*16)`；否则为 `ngtotnod × sizeof(complex*16)`。
+> 即 record 容量与 `is_SO == 0` 时相同，均为 `mg_nx × sizeof(complex*16)`；有效数据为开头 `2 × ng` 个系数。这与 `plot_wg.f90` 一致：`ug_two(ig) = ug_n_tmp(ng + ig)`（`ng` 为除以 2 后的 `ngtotnod`）。
+
+**已验证**（`test/data_nonscf/_SOC.WG`：`mg_nx = 1454`，`ng = (588, 571, 571, 571)`）：
+零填充恰好从 record 元素 `2ng` 处开始（如 node0 的零区间为 `[1176, 1454)`，共 278 个零）。
+若按"在容量边界 `mg_nx/2` 处分割 up/down"的旧理解，零应从 `1315` 开始，与实际不符——旧理解错误。
 
 ### 与 OUT.GKK 的关系
 

@@ -173,6 +173,141 @@ auto main() -> int {
             throw std::runtime_error("kpt 5 kinetic size mismatch: expected 1718");
         }
 
+        // ===== SOC dataset (test/data_nonscf/_SOC.GKK) =====
+        // is_SO == 1 layout: the header ngtotnod counts are doubled; each
+        // per-node record stores the G-list TWICE ([0..ng) == [ng..2ng),
+        // bit-for-bit), zero-padded to mg_nx doubles. The reader keeps only
+        // the first ng doubles of each record, so the merged arrays hold each
+        // G-vector exactly once. mg_nx is NOT halved. The checks below assert
+        // structural and physical invariants, not file-specific values.
+        GKK gkk_soc("test/data_nonscf/_SOC.GKK");
+        const auto& gs = gkk_soc.meta;
+
+        if (gs.is_SO != 1) {
+            throw std::runtime_error("[SOC] is_SO mismatch: expected 1");
+        }
+
+        const auto& kv_soc = gkk_soc.loadKPoint(0);
+        const auto ng_tot_soc = static_cast<std::size_t>(gs.ng_tot_per_kpt[0]);
+        if (kv_soc.kinetic.size() != ng_tot_soc || kv_soc.Kx.size() != ng_tot_soc ||
+            kv_soc.Ky.size() != ng_tot_soc || kv_soc.Kz.size() != ng_tot_soc) {
+            throw std::runtime_error("[SOC] merged array sizes != ng_tot_per_kpt[0]");
+        }
+
+        // Raw structural verification of the first node's four records
+        // (kinetic, Kx, Ky, Kz), bypassing the reader:
+        //   - record length == mg_nx doubles (capacity-sized record),
+        //   - the two halves of the stored data are identical bit-for-bit
+        //     (the "G-list stored twice" layout),
+        //   - Σ(ngtotnod/2) == ng_tot_per_kpt[0] from the reader metadata,
+        //   - the first half == the reader's node0 slice of `kinetic`
+        //     (i.e. the reader really keeps only the first half).
+        {
+            std::FILE* fp = std::fopen("test/data_nonscf/_SOC.GKK", "rb");
+            if (!fp) {
+                throw std::runtime_error("[SOC] cannot reopen GKK for raw check");
+            }
+            auto read_i32 = [&fp]() -> int {
+                int v;
+                if (std::fread(&v, sizeof(int), 1, fp) != 1) {
+                    throw std::runtime_error("[SOC] raw read failed");
+                }
+                return v;
+            };
+            auto skip_record = [&read_i32, &fp]() {
+                int len = read_i32();
+                int remaining = len;
+                char discard[512];
+                while (remaining > 0) {
+                    int chunk = remaining < static_cast<int>(sizeof(discard))
+                              ? remaining : static_cast<int>(sizeof(discard));
+                    if (std::fread(discard, 1, static_cast<std::size_t>(chunk), fp) !=
+                        static_cast<std::size_t>(chunk)) {
+                        throw std::runtime_error("[SOC] raw skip failed");
+                    }
+                    remaining -= chunk;
+                }
+                if (read_i32() != len) {
+                    throw std::runtime_error("[SOC] raw record markers mismatch");
+                }
+            };
+
+            skip_record();  // header ints
+            skip_record();  // Ecut
+            skip_record();  // AL
+
+            // record 4: nnode + ngtotnod — parse kpt0's per-node counts
+            int len4 = read_i32();
+            if (read_i32() != gs.nnode) {
+                throw std::runtime_error("[SOC] raw nnode mismatch");
+            }
+            std::vector<int> ng_node(gs.nnode);
+            int ng_sum = 0;
+            for (int n = 0; n < gs.nnode; ++n) {
+                ng_node[n] = read_i32() / 2;  // ngtotnod is doubled under SOC
+                ng_sum += ng_node[n];
+            }
+            // remaining ngtotnod entries of other k-points: read and discard
+            for (int i = 0; i < (gs.nkpt - 1) * gs.nnode; ++i) {
+                (void)read_i32();
+            }
+            if (read_i32() != len4) {
+                throw std::runtime_error("[SOC] raw record 4 markers mismatch");
+            }
+            if (ng_sum != gs.ng_tot_per_kpt[0]) {
+                throw std::runtime_error("[SOC] sum(ngtotnod/2) != reader ng_tot_per_kpt[0]");
+            }
+
+            const int ng0 = ng_node[0];
+            std::vector<double> buf(static_cast<std::size_t>(gs.mg_nx));
+            for (int rec = 0; rec < 4; ++rec) {
+                int len = read_i32();
+                if (len != gs.mg_nx * static_cast<int>(sizeof(double))) {
+                    throw std::runtime_error("[SOC] record length != mg_nx doubles");
+                }
+                if (std::fread(buf.data(), sizeof(double), buf.size(), fp) != buf.size()) {
+                    throw std::runtime_error("[SOC] raw read failed (data record)");
+                }
+                if (read_i32() != len) {
+                    throw std::runtime_error("[SOC] raw data record markers mismatch");
+                }
+                if (std::memcmp(buf.data(), buf.data() + ng0,
+                                static_cast<std::size_t>(ng0) * sizeof(double)) != 0) {
+                    throw std::runtime_error("[SOC] record " + std::to_string(rec) +
+                        ": two halves differ (expected G-list stored twice)");
+                }
+                if (rec == 0) {
+                    for (int i = 0; i < ng0; ++i) {
+                        if (buf[static_cast<std::size_t>(i)] !=
+                            kv_soc.kinetic[static_cast<std::size_t>(i)]) {
+                            throw std::runtime_error("[SOC] reader kinetic != raw first half at index " +
+                                std::to_string(i));
+                        }
+                    }
+                }
+            }
+            std::fclose(fp);
+        }
+
+        // Physical invariants on the merged data (catch duplicated halves or
+        // zero padding leaking into the arrays): kinetic == 0.5*|K|^2.
+        gkk_soc.validateKineticConsistency();
+
+        // Spherical view invariant: q == |K| for every merged G-vector.
+        gkk_soc.setDataView(KVecsView::Cartesian | KVecsView::Spherical);
+        const auto& kv_soc_sph = gkk_soc.loadKPoint(0);
+        if (kv_soc_sph.q.size() != ng_tot_soc) {
+            throw std::runtime_error("[SOC] spherical q size mismatch");
+        }
+        for (std::size_t i = 0; i < ng_tot_soc; ++i) {
+            double q_expected = std::sqrt(kv_soc_sph.Kx[i] * kv_soc_sph.Kx[i] +
+                                          kv_soc_sph.Ky[i] * kv_soc_sph.Ky[i] +
+                                          kv_soc_sph.Kz[i] * kv_soc_sph.Kz[i]);
+            if (std::abs(kv_soc_sph.q[i] - q_expected) > 1e-12) {
+                throw std::runtime_error("[SOC] spherical q != |K| at index " + std::to_string(i));
+            }
+        }
+
         std::println("All GKK tests passed!");
         return 0;
     } catch (const std::exception& e) {

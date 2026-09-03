@@ -313,10 +313,12 @@ auto GKK::readMetadata() -> void {
     meta.is_SO = header[6];
     meta.islda = header[7];
 
-    // handle spin-orbit coupling
-    if (meta.is_SO == 1) {
-        meta.mg_nx /= 2;
-    }
+    // NOTE (is_SO == 1): mg_nx is NOT halved — it stays the per-node record
+    // capacity in doubles. Each of the 4 records (kinetic/Kx/Ky/Kz) holds the
+    // G-list twice ([0..ng) and [ng..2ng) are identical, verified bit-for-bit
+    // on test/data_nonscf/_SOC.GKK) followed by zero padding up to mg_nx.
+    // Only ngtotnod counts are doubled and need /2; reading the first ng
+    // doubles per record already discards the duplicate half.
 
     // Record 2: Ecut
     readRecord(&meta.Ecut, "Ecut");

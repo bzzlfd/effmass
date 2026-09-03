@@ -63,7 +63,7 @@ private:
     auto readRecord(void* dst, const char* context) -> void; // read full record
     auto readRecord(void* dst, std::size_t nbytes, const char* context) -> void; // read nbytes, skip rest
     auto readRecordSOC(std::complex<double>* dst_up, std::complex<double>* dst_down,
-                       int ng, const char* context) -> void; // read SOC record: up[0..ng) + down[0..ng)
+                       int ng, const char* context) -> void; // read SOC record: [up: ng][down: ng] contiguous + padding skip
 
     auto readMetadata() -> void;                        // read file metadata
     auto readNgtotnod(int record_len) -> void;          // read ngtotnod array
@@ -209,9 +209,18 @@ auto WG::readRecord(void* dst, std::size_t nbytes, const char* context) -> void 
 
 auto WG::readRecordSOC(std::complex<double>* dst_up, std::complex<double>* dst_down,
                        int ng, const char* context) -> void {
+    // SOC band record layout (verified against test/data_nonscf/_SOC.WG):
+    //   [up: ng][down: ng] stored back-to-back at the start of the record,
+    //   followed by zero padding up to the record capacity (mg_nx complex
+    //   numbers). The down component starts right after up — the split is at
+    //   ng, NOT at the capacity boundary mg_nx/2. This matches plot_wg.f90:
+    //       ug_two(ig) = ug_n_tmp(ng + ig)
     int len = readRecordLength();
     std::size_t cplx_size = sizeof(std::complex<double>);
-    std::size_t half = static_cast<std::size_t>(len) / (2 * cplx_size);
+    std::size_t capacity = static_cast<std::size_t>(len) / cplx_size;
+    if (capacity < 2 * static_cast<std::size_t>(ng)) {
+        throw std::runtime_error(std::string(context) + ": record smaller than 2*ng SOC coefficients");
+    }
 
     auto read_cplx = [this, cplx_size](std::complex<double>* dst, int n, const char* ctx) {
         auto nbytes = static_cast<std::size_t>(n) * cplx_size;
@@ -227,9 +236,8 @@ auto WG::readRecordSOC(std::complex<double>* dst_up, std::complex<double>* dst_d
     };
 
     read_cplx(dst_up, ng, context);
-    skip_cplx(half - static_cast<std::size_t>(ng));
-    read_cplx(dst_down, ng, context);
-    skip_cplx(half - static_cast<std::size_t>(ng));
+    read_cplx(dst_down, ng, context);  // down immediately follows up
+    skip_cplx(capacity - 2 * static_cast<std::size_t>(ng));
 
     checkRecordLength(len);
 }
@@ -249,9 +257,11 @@ auto WG::readMetadata() -> void {
     meta.is_SO = header[7];
     meta.islda = header[8];
 
-    if (meta.is_SO == 1) {
-        meta.mg_nx /= 2;
-    }
+    // NOTE (is_SO == 1): mg_nx is NOT halved. It stays the per-node record
+    // capacity in complex numbers: every band record is zero-padded to mg_nx
+    // elements, and the valid part is the first 2*ng coefficients
+    // ([up: ng][down: ng] back-to-back, see readRecordSOC).
+    // Only ngtotnod counts are doubled in the file and need /2.
 
     // Record 2: Ecut
     readRecord(&meta.Ecut, "Ecut");
