@@ -30,12 +30,17 @@ export {
 ///
 /// Two modes:
 ///   None      — evaluations compute directly via complex exp (no caching).
-///   Separable — evaluations use precomputed 1D phase tables of size n1×n2×n3,
-///               exploiting the identity
+///   Separable — evaluations compose from three precomputed 1D phase tables
+///               (sizes n1, n2, n3), exploiting the identity
 ///                 exp(-i·2π·(k+g)·τ) = exp(-i·2π·k·τ)
 ///                                     × exp(-i·2π·g_x·τ_x)
 ///                                     × exp(-i·2π·g_y·τ_y)
 ///                                     × exp(-i·2π·g_z·τ_z)
+///               The composition is written in explicit real components:
+///               std::complex::operator* carries a C99 Annex-G NaN fallback
+///               (scalar branch, defeats vectorization at call sites), while
+///               the component-wise products below are branch-free and
+///               SIMD-friendly — identical values for all finite inputs.
 ///
 /// In Separable mode the cache stores:
 ///   p_x[i] = exp(-i·2π·(G_x)·τ_x)   G_x = i - n1/2 - B,  B = CACHE_BUFFER
@@ -132,7 +137,14 @@ auto StructureFactor::operator()(vector3d<int> g) const -> std::complex<double>
     assert(iy < p_y_.size());
     assert(iz < p_z_.size());
 
-    return p_x_[ix] * p_y_[iy] * p_z_[iz];
+    // Branch-free composition in real components — same value as
+    // p_x_[ix] * p_y_[iy] * p_z_[iz] for finite inputs, but without the
+    // Annex-G NaN fallback of std::complex::operator* (see class doc).
+    auto ax = p_x_[ix], ay = p_y_[iy], az = p_z_[iz];
+    double tr = ax.real() * ay.real() - ax.imag() * ay.imag();
+    double ti = ax.real() * ay.imag() + ax.imag() * ay.real();
+    return {tr * az.real() - ti * az.imag(),
+            ti * az.real() + tr * az.imag()};
 }
 
 auto StructureFactor::k_phase(vector3d<double> k) const -> std::complex<double>
