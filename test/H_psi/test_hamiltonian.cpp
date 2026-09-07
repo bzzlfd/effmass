@@ -177,6 +177,70 @@ auto main() -> int {
     }
 
     // =====================================================================
+    //  5b. Lifecycle gate: services require finalize(); reload invalidates
+    //      live Callables; re-finalize + set_ikpt recovers.
+    // =====================================================================
+    {
+        Hamiltonian h("test/data_scf");
+        h.loadATOM ("atom.config");
+        h.loadNCPP("Al.SG15.PBE.UPF");
+        h.loadNCPP("N.SG15.PBE.UPF");
+        h.loadGKK  ("OUT.GKK");
+        h.loadWG   ("OUT.WG");
+        h.loadVR   ("OUT.VR");
+
+        // (a) at_k before finalize throws, with an actionable message
+        bool threw = false;
+        try {
+            auto c = h.at_k(0);
+            (void)c;
+        } catch (const std::runtime_error& e) {
+            threw = true;
+            if (!std::string(e.what()).contains("finalize")) {
+                std::println("FAIL: at_k-before-finalize error not informative:\n{}", e.what());
+                return 1;
+            }
+        }
+        if (!threw) { std::println("FAIL: at_k() before finalize() should throw"); return 1; }
+        std::println("PASS: at_k() before finalize() throws");
+
+        // (b) after finalize, the service works end-to-end
+        h.finalize();
+        auto c = h.at_k(0);
+        int ng = c.dim();
+        if (ng < 1) { std::println("FAIL: dim() after finalize"); return 1; }
+        std::vector<std::complex<double>> psi(static_cast<std::size_t>(ng), {0.5, 0.25});
+        std::vector<std::complex<double>> hpsi(static_cast<std::size_t>(ng), {0.0, 0.0});
+        c(psi, hpsi);
+
+        // (c) a loadXxx after finalize unfinalizes → live Callable refuses
+        h.loadVR("OUT.VR");
+        threw = false;
+        try { c(psi, hpsi); }
+        catch (const std::runtime_error&) { threw = true; }
+        if (!threw) { std::println("FAIL: Callable should throw after data reload"); return 1; }
+
+        // (d) set_ikpt also refuses while unfinalized
+        threw = false;
+        try { c.set_ikpt(0); }
+        catch (const std::runtime_error&) { threw = true; }
+        if (!threw) { std::println("FAIL: set_ikpt should throw while unfinalized"); return 1; }
+        std::println("PASS: reload invalidates live Callable (operator()/set_ikpt throw)");
+
+        // (e) re-finalize bumps the epoch; set_ikpt rebuilds under it
+        h.finalize();
+        c.set_ikpt(0);
+        std::fill(hpsi.begin(), hpsi.end(), std::complex<double>{0.0, 0.0});
+        c(psi, hpsi);
+
+        // (f) finalize() without an intervening load keeps the Callable valid
+        //     (epoch must not bump spuriously)
+        h.finalize();
+        c(psi, hpsi);
+        std::println("PASS: finalize + set_ikpt recovers; no-op finalize keeps Callable valid");
+    }
+
+    // =====================================================================
     //  6. Constructor throws when base_dir does not exist
     // =====================================================================
     {

@@ -15,17 +15,32 @@ op(psi, hpsi);                // H|ψ⟩
 op.set_ikpt(jkpt);            // rebind to a different k-point (reconstructs Ylm)
 
 auto grad = h.gradient();
-grad.at_k_a(ikpt, KDir::X);   // ∂H/∂k_x |ψ⟩
+auto g_op = grad.at_k(ikpt);  // → Gradient::Callable
+std::vector<std::complex<double>> dx(ng), dy(ng), dz(ng);
+g_op(psi, GradHPsi{dx, dy, dz});  // ∂H/∂k_α|ψ⟩, 一次算全部请求的方向
 
 auto hess = h.hessian();
-hess.at_k_ab(ikpt, KDir::X, KDir::Y); // ∂²H/∂k_x∂k_y |ψ⟩
+auto h_op = hess.at_k(ikpt);  // → Hessian::Callable
+h_op(psi, HessHPsi{...});     // ∂²H/∂k_α∂k_β|ψ⟩, 一次算全部请求的分量
 ```
 
 #### Ylm 缓存
 
 `RealSphericalHarmonics` (Ylm) 在 Callable 构造时一次构建并缓存，而非在每次 `operator()` 中重新构造。Ylm 依赖 k 点（`theta/phi` 来自 GKK），因此 Callable 绑定到一个 k 点。`set_ikpt()` 可切换 k 点并触发 Ylm 重建。
 
-Ylm 内部向量预分配到 `ng_max_`（所有 k 点的最大 G 矢量数），使 k 点切换时不触发堆重分配。若 `enable_psp_nonlocal_ = false`（无需非局域部分），Ylm 不构造。
+Ylm 内部向量预分配到 `ng_max_`（所有 k 点的最大 G 矢量数），使 k 点切换时不触发堆重分配。若无需非局域部分（`psp_features_` 未含 `PSPFeature::Nonlocal`），Ylm 不构造。
+
+#### 非局域投影子缓存
+
+`Callable` 与 `Gradient::Callable` 在 `set_ikpt()` 中预构建与波函数无关、仅依赖 k 点的查表，`operator()`（矩阵元 workload 下每 band 调用一次）直接读取：
+
+- per-type：β(q)、β′(q)、β/q 表（含 q→0 极限 β′(0)），由 `BetaqTables`/`DBetaqTables` 对该 k 点全部 G 的 q 值插值——样条插值是重建成本的大头，故物化。
+
+结构因子**不入缓存**：`operator()` 每原子现场构造 Separable `StructureFactor`（三条 1D 相位表，≈3×(n_i+8) 个 exp），并在 psi_rot 与收尾 fold-back 循环中逐 ig 组合无 k 的 S_g（见下文「k 相位的抵消」）——实测重算（~12 FLOP/ig，无分支）比维持任何缓存状态（物化 `[atom][ig]` 表或跨 band 保管 1D 表）更划算。
+
+guard（`operator()` 入口检查 `current_ikpt() == ikpt_` 与数据代 `epoch_`）保证缓存与 GKK 当前数据一致；`set_ikpt()` 的命中键为 `(ikpt, epoch)` —— 同 k 同代只重绑 GKK 不重建，换 k 或换代才全量重建（见下文 `finalize()` 的生命周期语义）。
+
+非局域求值采用**相位提取**：投影子值 = (实数径向-角度部分) × S，每原子先把波函数旋入原子相位框架（`psi_rot = S*·ψ`，共轭来自左矢 ⟨p| 一侧，收尾乘回的是右矢一侧的 S；命名避开 χ —— 该符号留给 Vanderbilt 赝势理论中的残量函数 χ = (ε−T−V)|φ⟩），G 循环化为实数×复数的逐分量运算（可向量化），相位 S 仅在每原子收尾乘回一次。S 的组合与 fold-back 均为实数分量写法——`std::complex::operator*` 携带 C99 Annex-G NaN 回退（标量分支，阻碍向量化），对有限输入显式实数展开逐位等价。
 
 #### FFT plan 缓存
 
@@ -81,7 +96,7 @@ auto& occ = h.occ();
 
 未加载时抛出 `std::runtime_error`。支持通过 `hasGKK()`、`hasWG()` 等查询是否存在。
 
-#### `finalize()` — 后处理初始化
+#### `finalize()` — 后处理初始化与生命周期门控
 
 所有 `loadXxx()` 完成后，应该调用finalize()：
 这在语义上很明确；同时以下需求需要在这里计算：
@@ -89,6 +104,22 @@ auto& occ = h.occ();
 1. ncpp:Betaq 缓存 BetaqTables 构造
 2. 因为 loadXxx 的不确定性，有些 Hamiltonian 的成员变量不方便在 load 时初始化，在这里初始化
 3. Extended consistency checks
+
+**生命周期状态机（`finalized_` + `epoch_`）：**
+
+- 每个 `loadXxx()` 清除 `finalized_`（重新打开加载阶段）；
+- `finalize()` 在**成功结尾**置位 `finalized_`，且仅当加载阶段曾被（重）打开时自增数据代计数 `epoch_` —— 无 load 介入的重复 finalize 不自增；
+- 算符服务（`at_k()` / `set_ikpt()` / `operator()`）要求 `finalized_ == true`，未定版时抛出带指引的异常。
+
+这样"loadXxx → finalize → 使用算符"成为唯一的合法路径，重载数据无法在 finalize 与算符求值之间悄悄插入。存活于重载之前的 Callable 通过 `(ikpt, epoch)` 二元组感知失效：
+
+| 场景 | Callable 反应 |
+|------|--------------|
+| GKK 当前 k 点被切走（数据未变） | `operator()` 守卫抛异常；`set_ikpt(同k)` 命中缓存，只重绑 |
+| `loadXxx` 后未重新 finalize | `operator()`/`set_ikpt` 抛异常（未定版） |
+| `loadXxx` + 重新 finalize（epoch 已变） | `operator()` 守卫抛异常；`set_ikpt(同k)` 检测到换代，自动全量重建 |
+
+epoch 的语义是"Callable 缓存依赖闭包（GKK k 点数据、NCPP 表、原子位置、canonical 网格）的数据代"；`loadVR`/`loadWG`/`loadEIGEN` 虽不在闭包内（operator() 每次现读），但同样参与门控 —— 简单优先，过度失效的代价只是一次重建。
 
 
 

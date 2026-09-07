@@ -203,6 +203,24 @@ struct HessHPsi {
             // set_ikpt() can switch k-points without heap reallocation.
             mutable std::optional<RealSphericalHarmonicsEngine> engine_;
             mutable RealSphericalHarmonicsData ylm_data_;
+
+            // --- nonlocal projector caches (wavefunction-independent) ---
+            // β(q) depends on q = |G+k| only, and spline interpolation is the
+            // expensive part — so it is tabulated per (l, ib) in set_ikpt and
+            // operator() reads tables. The structure factor needs no cached
+            // state: operator() builds a per-atom Separable StructureFactor
+            // (three tiny 1D phase tables) and composes the k-free
+            // S_g = exp(-i·2π·g·τ) from it on the fly (~12 FLOP per G); the
+            // k-phase cancels between bra and ket projectors
+            // (see StructureFactor).
+            struct BetaCache {
+                int l, ib;
+                double lambda;
+                std::vector<double> beta_q;   // [ig]  β_l,ib(q_ig)
+            };
+            std::vector<std::vector<BetaCache>> beta_cache_;        // [ityp]
+            int cached_ikpt_{-1};   // ikpt the engine + caches above were built for (-1: none)
+            std::uint64_t epoch_at_build_{0};   // parent epoch at cache build (0: never built)
         };
         auto at_k(int ikpt) const -> Callable { return Callable(this, ikpt); }
 
@@ -250,6 +268,28 @@ struct HessHPsi {
                 mutable RealSphericalHarmonicsData ylm_data_;
                 mutable RealSphericalHarmonicsData ylm_ang_grad_theta_data_{RealSphericalHarmonicsData::Quantity::AngGradTheta};
                 mutable RealSphericalHarmonicsData ylm_ang_grad_phi_data_{RealSphericalHarmonicsData::Quantity::AngGradPhi};
+
+                // --- nonlocal projector caches (wavefunction-independent) ---
+                // β(q)/β′(q)/β/q tables depend on q = |G+k| only, and spline
+                // interpolation is the expensive part — so they are rebuilt in
+                // set_ikpt and operator() (called once per band in
+                // matrix-element workloads) reads them as tables. The
+                // structure factor needs no cached state: operator() builds a
+                // per-atom Separable StructureFactor (three tiny 1D phase
+                // tables) and composes the k-free S_g = exp(-i·2π·g·τ) from
+                // it on the fly — the k-phase exp(-i·2π·k·τ) cancels exactly
+                // between the bra and ket projectors of the same-k action
+                // (see StructureFactor).
+                struct BetaGradCache {
+                    int l, ib;
+                    double lambda;
+                    std::vector<double> beta_q;       // [ig]  β_l,ib(q_ig)
+                    std::vector<double> dbeta_q;      // [ig]  β′_l,ib(q_ig)
+                    std::vector<double> beta_over_q;  // [ig]  β/q  (q→0 limit β′(0) folded in)
+                };
+                std::vector<std::vector<BetaGradCache>> beta_grad_cache_;   // [ityp]
+                int cached_ikpt_{-1};   // ikpt the engine + caches above were built for (-1: none)
+                std::uint64_t epoch_at_build_{0};   // parent epoch at cache build (0: never built)
 
                 // Trig arrays live in RealSphericalHarmonicsEngine;
                 // accessed via sinTheta()/cosTheta()/sinPhi()/cosPhi().
@@ -331,6 +371,18 @@ struct HessHPsi {
         /// Reset by loadXxx() when a file is loaded/reloaded so affected pairs
         /// are re-checked.
         std::uint64_t part2_done_{0};
+
+        /// Lifecycle gate: set by finalize(), cleared by every loadXxx().
+        /// Callable services (at_k / set_ikpt / operator()) refuse to run
+        /// while data loading is open, so a reload cannot slip unnoticed
+        /// between finalize() and operator evaluation.
+        bool finalized_{false};
+
+        /// Data generation counter: incremented by finalize() whenever the
+        /// loading phase was (re)opened since the last finalize.  Callables
+        /// snapshot it; a mismatch invalidates their caches — operator()
+        /// throws, set_ikpt() rebuilds.
+        std::uint64_t epoch_{0};
 
         // -------------------------------------------------------------------
         //  Part 1  —  canonical physical quantities (quantity-centered check)

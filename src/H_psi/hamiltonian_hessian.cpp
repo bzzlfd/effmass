@@ -13,6 +13,8 @@ Hamiltonian::Hessian::Callable::Callable(
     const Hamiltonian* parent, int ikpt)
     : parent_(parent), ikpt_(ikpt)
 {
+    if (!parent_->finalized_)
+        throw std::runtime_error("hessian H|ψ⟩ requires finalize() first (data loading still open)");
     if (!parent_->gkk_)  throw std::runtime_error("hessian H|ψ⟩ requires GKK");
     if (!parent_->wg_)   throw std::runtime_error("hessian H|ψ⟩ requires WG");
     if (!parent_->vr_)   throw std::runtime_error("hessian H|ψ⟩ requires VR");
@@ -60,6 +62,10 @@ auto Hamiltonian::Hessian::Callable::dim() const -> int {
 //  correct number of G-vectors.
 // -----------------------------------------------------------------------------
 auto Hamiltonian::Hessian::Callable::set_ikpt(int ikpt) -> void {
+    if (!parent_->finalized_)
+        throw std::runtime_error(
+            "Hessian::Callable::set_ikpt: data changed since finalize() — re-run finalize() first");
+
     ikpt_ = ikpt;
 
     parent_->gkk().setDataView(KVecsView::Cartesian | KVecsView::Integer | KVecsView::Spherical);

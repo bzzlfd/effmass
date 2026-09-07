@@ -10,6 +10,8 @@ import H_psi.structure_factor;
 Hamiltonian::Callable::Callable(const Hamiltonian* parent, int ikpt)
     : parent_(parent), ikpt_(ikpt)
 {
+    if (!parent_->finalized_)
+        throw std::runtime_error("H|ψ⟩ requires finalize() first (data loading still open)");
     if (!parent_->gkk_)  throw std::runtime_error("H|ψ⟩ requires GKK");
     if (!parent_->vr_)   throw std::runtime_error("H|ψ⟩ requires VR");
     if (!parent_->atom_) throw std::runtime_error("H|ψ⟩ requires ATOM");
@@ -60,6 +62,10 @@ auto Hamiltonian::Callable::dim() const -> int {
 //  occurs when ng_ <= parent_->ng_max_.
 // -----------------------------------------------------------------------------
 auto Hamiltonian::Callable::set_ikpt(int ikpt) -> void {
+    if (!parent_->finalized_)
+        throw std::runtime_error(
+            "Callable::set_ikpt: data changed since finalize() — re-run finalize() first");
+
     ikpt_ = ikpt;
 
     parent_->gkk().setDataView(KVecsView::Cartesian | KVecsView::Integer | KVecsView::Spherical);
@@ -68,6 +74,15 @@ auto Hamiltonian::Callable::set_ikpt(int ikpt) -> void {
 
     ng_ = static_cast<int>(kv.kinetic.size());
     // n1_, n2_, n3_ unchanged (FFT grid is k-point-independent)
+
+    // Cache hit — the Ylm engine and projector caches were built by an earlier
+    // set_ikpt(ikpt) under the same data generation (epoch), and a generation
+    // can only change via loadXxx() + finalize(), so they remain valid.  Only
+    // the GKK rebind above was needed: operator()'s guard requires GKK's
+    // current k-point to match, and loadKPoint() fast-paths when it already
+    // does.  NB: ikpt_ cannot serve as the hit key — the constructor assigns
+    // it before the first set_ikpt() call.
+    if (ikpt == cached_ikpt_ && parent_->epoch_ == epoch_at_build_) return;
 
     // Ylm — construct Engine on first call, reinit on subsequent calls.
     // Data (ylm_data_) is a direct member, no lazy init needed.
@@ -82,6 +97,51 @@ auto Hamiltonian::Callable::set_ikpt(int ikpt) -> void {
             ylm_data_.reserveNg(parent_->ng_max_);
         }
     }
+
+    // --- nonlocal projector caches (wavefunction-independent) ----------------
+    // β(q) depends on q = |G+k|, and its spline interpolation is the expensive
+    // part — tabulate it once per k-point here so operator() (called once per
+    // band in per-state workloads) reads tables instead of re-interpolating.
+    // The structure factor is not cached at all: operator() builds a
+    // per-atom Separable StructureFactor on the fly (measured cheaper than
+    // maintaining cached state).
+    beta_cache_.clear();
+    if (parent_->psp_features_ & static_cast<std::uint64_t>(PSPFeature::Nonlocal)) {
+        const auto& atom = parent_->atom();
+        beta_cache_.resize(static_cast<std::size_t>(atom.ntyp));
+
+        for (auto&& type : atom.eachType()) {
+            const auto& ncp = parent_->ncpp(type.z);
+            auto& bc = beta_cache_[static_cast<std::size_t>(type.ityp)];
+            int l_max = ncp.meta.l_max;
+            if (l_max >= 0) {
+                const auto& betaq_tables = parent_->betaqTables(type.z);
+
+                for (int l = 0; l <= l_max; ++l) {
+                    auto pb = ncp.projectorBlock(l);
+                    if (pb.B.rows <= 0) continue;
+
+                    for (int ib = 0; ib < pb.B.rows; ++ib) {
+                        double lambda = pb.B[ib, ib];
+                        if (std::abs(lambda) < 1e-15) continue;
+
+                        std::vector<double> beta_q(static_cast<std::size_t>(ng_));
+                        for (int ig = 0; ig < ng_; ++ig)
+                            beta_q[static_cast<std::size_t>(ig)] =
+                                betaq_tables.interpolate(l, ib, kv.q[ig]);
+
+                        bc.push_back({l, ib, lambda, std::move(beta_q)});
+                    }
+                }
+            }
+
+            // (No per-atom structure factor state: types with no projectors
+            // simply contribute an empty beta_cache_ entry, which operator()
+            // skips.)
+        }
+    }
+    cached_ikpt_ = ikpt;   // set only after the full rebuild (exception-safe hit key)
+    epoch_at_build_ = parent_->epoch_;
 }
 
 // -----------------------------------------------------------------------------
@@ -95,6 +155,15 @@ void Hamiltonian::Callable::operator()(
     std::span<const std::complex<double>> psi,
     std::span<std::complex<double>> hpsi) const
 {
+    // Guard: parent data generation must match the one this Callable's engine
+    // and caches were built for — a loadXxx() + finalize() cycle since
+    // construction invalidates them (an unfinalized reload bumps nothing yet,
+    // hence the explicit finalized_ check).
+    if (!parent_->finalized_ || parent_->epoch_ != epoch_at_build_)
+        throw std::runtime_error(
+            "Callable: Hamiltonian data changed since construction — "
+            "finalize() (if pending), then set_ikpt() to rebind");
+
     // Guard: ensure GKK's internal k-point data hasn't been externally
     // mutated since construction (the Ylm engine was built from theta/phi
     // at that time and would be inconsistent otherwise).
@@ -201,6 +270,36 @@ void Hamiltonian::Callable::operator()(
 
     const auto& atom = parent_->atom();
 
+    // --- phase-hoisted evaluation ---------------------------------------------
+    //  Goal: keep complex×complex multiplication out of the hot G loops —
+    //  std::complex operator* carries a C99 Annex-G NaN fallback that
+    //  defeats vectorization, while real×complex is component-wise and
+    //  SIMD-friendly.
+    //
+    //  Per atom, the contribution to accumulate into hpsi is
+    //      S · Σ_{l,m} (β·Y_lm) · λ · ⟨(β·Y_lm)·S | ψ⟩
+    //  with β·Y_lm = β(q)·Y_lm(q̂) ∈ ℝ the real form factor (tabulated per
+    //  (l,m) in beta_ylm_buf) and S the structure factor — the only complex
+    //  factor, appearing on both bra and ket side.
+    //
+    //  Regrouping to push complex work out of the channel loops:
+    //   1. Bra side: ⟨(β·Y_lm)·S|ψ⟩ = Σ_G (β·Y_lm)·(S*·ψ).  Fold S* into ψ
+    //      once per atom; every inner product is then real×complex.
+    //   2. Ket side: S is a common factor of every (l,m) channel — hoist it
+    //      out of the Σ_{l,m} and apply one complex rotation per atom
+    //      (hpsi += S·Σ_{l,m}) instead of per channel per G.
+    //
+    //  Intermediates:
+    //      beta_ylm_buf — per-G β·Y_lm of the current channel (real)
+    //      psi_rot      — per-G S*·ψ  (input side; rebuilt per atom)
+    //      inner        — Σ_G (β·Y_lm)·psi_rot, one scalar per channel
+    //      vnl_acc_rot  — per-G Σ_{l,m} (β·Y_lm)·λ·inner  (output side;
+    //                     zeroed per atom, folded back once per atom)
+    auto ng_sz = static_cast<std::size_t>(ng_);
+    std::vector<std::complex<double>> psi_rot(ng_sz);
+    std::vector<std::complex<double>> vnl_acc_rot(ng_sz);
+    std::vector<double> beta_ylm_buf(ng_sz);
+
 #if HPSI_DEBUG >= 1
     double dbg_e_nl = 0.0;
 #endif
@@ -209,63 +308,57 @@ void Hamiltonian::Callable::operator()(
 #endif
 
     for (auto&& type : atom.eachType()) {
-        const auto& ncp = parent_->ncpp(type.z);
-        int l_max = ncp.meta.l_max;
-        if (l_max < 0) continue;
-
-        const auto& betaq_tables = parent_->betaqTables(type.z);
-
-        // Precompute β(q) per (l, ib) — τ-independent, cached once for all atoms.
-        struct BetaCache { int l; int ib; double lambda; std::vector<double> beta_q; };
-        std::vector<BetaCache> beta_cache;
-        for (int l = 0; l <= l_max; ++l) {
-            auto pb = ncp.projectorBlock(l);
-            if (pb.B.rows <= 0) continue;
-
-            for (int ib = 0; ib < pb.B.rows; ++ib) {
-                double lambda = pb.B[ib, ib];
-                if (std::abs(lambda) < 1e-15) continue;
-
-                std::vector<double> beta_q(static_cast<std::size_t>(ng_));
-                for (int ig = 0; ig < ng_; ++ig)
-                    beta_q[ig] = betaq_tables.interpolate(l, ib, kv.q[ig]);
-
-                beta_cache.push_back({l, ib, lambda, std::move(beta_q)});
-            }
-        }
+        // β(q) tables come from the cache built in set_ikpt()
+        // (wavefunction-independent). An empty entry covers both l_max < 0
+        // and projector-free elements.
+        const auto& beta_cache = beta_cache_[static_cast<std::size_t>(type.ityp)];
         if (beta_cache.empty()) continue;
 
         // Loop over atoms of this type
         for (auto&& ad : atom.eachTypeAtom(type.ityp)) {
-            auto tau = ad.coord;
-
-            // --- Structure factor: S(g,k) = exp(-i·2π·(k+g)·τ) ---
-            StructureFactor sf(tau, n1_, n2_, n3_);
-
-            // Precompute S(g,k) for all G-vectors (independent of l,m,ib)
-            std::vector<std::complex<double>> sf_vals(
-                static_cast<std::size_t>(ng_));
-            for (int ig = 0; ig < ng_; ++ig) {
-                sf_vals[ig] = sf(kv.g_idx[ig], kv.kPoint);
-            }
+            // Per-atom Separable structure factor — three tiny 1D phase
+            // tables (≈ 3×(n_i+8) exps per atom per call, measured
+            // negligible); S_g is composed from them per G below. k-free:
+            // the exp(-i·2π·k·τ) phase cancels between the bra and ket
+            // projectors of the same-k action.
+            StructureFactor sf(ad.coord, n1_, n2_, n3_);
 
 #if HPSI_DEBUG >= 2
-        double dbg_nl_this_atom = 0.0;
-        double vol = parent_->gkk().meta.lattice.volume();
-        std::println("[HPSI_DEBUG:2]   atom {}#{} tau=({:.6f},{:.6f},{:.6f})",
-                     ncp.meta.element, type.ityp, tau.x, tau.y, tau.z);
+            double dbg_nl_this_atom = 0.0;
+            double vol = parent_->gkk().meta.lattice.volume();
+            std::println("[HPSI_DEBUG:2]   atom {}#{} tau=({:.6f},{:.6f},{:.6f})",
+                         parent_->ncpp(type.z).meta.element, type.ityp,
+                         ad.coord.x, ad.coord.y, ad.coord.z);
 #endif
+
+            // ψ_rot = S*·ψ — ψ rotated into the atom's phase frame. The
+            // conjugation is the bra-side one of ⟨p|ψ⟩ (β·Y_lm real ⟹
+            // conj((β·Y_lm)·S) = (β·Y_lm)·S*); the fold-back below uses S unconjugated
+            // (ket side). S is composed on the fly from the atom's Separable
+            // tables; all products are written with real components to stay
+            // vectorizable (std::complex multiplication carries a C99
+            // Annex-G NaN fallback).
+            for (int ig = 0; ig < ng_; ++ig) {
+                auto S = sf(kv.g_idx[ig]);
+                auto p = psi[static_cast<std::size_t>(ig)];
+                psi_rot[static_cast<std::size_t>(ig)] = {
+                    S.real() * p.real() + S.imag() * p.imag(),
+                    S.real() * p.imag() - S.imag() * p.real()
+                };
+            }
+            std::fill(vnl_acc_rot.begin(), vnl_acc_rot.end(), 0.0);
 
             for (const auto& bc : beta_cache) {
                 for (int m = -bc.l; m <= bc.l; ++m) {
                     const auto& ylm_lm = ylm_data_.get(*engine_, bc.l, m);
 
-                    // First pass:  inner = ⟨projector|ψ⟩
+                    // First pass:  inner = ⟨projector|ψ⟩ = Σ (β·Y_lm)·ψ_rot
                     std::complex<double> inner = 0.0;
                     for (int ig = 0; ig < ng_; ++ig) {
-                        auto p = std::complex<double>(
-                            bc.beta_q[ig] * ylm_lm[ig], 0.0) * sf_vals[ig];
-                        inner += std::conj(p) * psi[ig];
+                        double beta_ylm = bc.beta_q[static_cast<std::size_t>(ig)]
+                                        * ylm_lm[static_cast<std::size_t>(ig)];
+                        beta_ylm_buf[static_cast<std::size_t>(ig)] = beta_ylm;
+                        inner += beta_ylm * psi_rot[static_cast<std::size_t>(ig)];
                     }
 
 #if HPSI_DEBUG >= 1
@@ -276,7 +369,7 @@ void Hamiltonian::Callable::operator()(
                     double proj_norm2 = 0.0;
                     for (int ig = 0; ig < ng_; ++ig) {
                         auto p = std::complex<double>(
-                            bc.beta_q[ig] * ylm_lm[ig], 0.0) * sf_vals[ig];
+                            bc.beta_q[ig] * ylm_lm[ig], 0.0) * sf(kv.g_idx[ig]);
                         proj_norm2 += std::norm(p);
                     }
                     dbg_nl_this_atom += bc.lambda * std::norm(inner);
@@ -288,17 +381,26 @@ void Hamiltonian::Callable::operator()(
                                      dbg_ip_scaled, proj_norm2);
 #endif
 
-                    // Second pass:  hpsi += λ · inner · |projector⟩
+                    // Second pass:  vnl_acc_rot += λ·inner·(β·Y_lm)   (real × complex)
                     for (int ig = 0; ig < ng_; ++ig) {
-                        auto p = std::complex<double>(
-                            bc.beta_q[ig] * ylm_lm[ig], 0.0) * sf_vals[ig];
-                        hpsi[ig] += bc.lambda * inner * p;
+                        vnl_acc_rot[static_cast<std::size_t>(ig)] +=
+                            bc.lambda * inner * beta_ylm_buf[static_cast<std::size_t>(ig)];
                     }
                 }
             }
+
+            // Fold the phase back in — once per atom, not per (l,m).
+            // (real components: keeps the Annex-G branch out of the hot loop)
+            for (int ig = 0; ig < ng_; ++ig) {
+                auto S = sf(kv.g_idx[ig]);
+                const auto& a = vnl_acc_rot[static_cast<std::size_t>(ig)];
+                hpsi[static_cast<std::size_t>(ig)] +=
+                    std::complex<double>{S.real() * a.real() - S.imag() * a.imag(),
+                                         S.real() * a.imag() + S.imag() * a.real()};
+            }
 #if HPSI_DEBUG >= 2
-        std::println("[HPSI_DEBUG:2]   total_V_NL(atom)={:.12e}  ×Ω={:.12e}",
-                     dbg_nl_this_atom, dbg_nl_this_atom * vol);
+            std::println("[HPSI_DEBUG:2]   total_V_NL(atom)={:.12e}  ×Ω={:.12e}",
+                         dbg_nl_this_atom, dbg_nl_this_atom * vol);
 #endif
         }
     }

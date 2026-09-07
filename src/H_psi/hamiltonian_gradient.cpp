@@ -20,6 +20,8 @@ Hamiltonian::Gradient::Callable::Callable(
     const Hamiltonian* parent, int ikpt)
     : parent_(parent), ikpt_(ikpt)
 {
+    if (!parent_->finalized_)
+        throw std::runtime_error("gradient H|ψ⟩ requires finalize() first (data loading still open)");
     if (!parent_->gkk_)  throw std::runtime_error("gradient H|ψ⟩ requires GKK");
     if (!parent_->wg_)   throw std::runtime_error("gradient H|ψ⟩ requires WG");
     if (!parent_->vr_)   throw std::runtime_error("gradient H|ψ⟩ requires VR");
@@ -69,6 +71,10 @@ auto Hamiltonian::Gradient::Callable::dim() const -> int {
 //  are present.
 // -----------------------------------------------------------------------------
 auto Hamiltonian::Gradient::Callable::set_ikpt(int ikpt) -> void {
+    if (!parent_->finalized_)
+        throw std::runtime_error(
+            "Gradient::Callable::set_ikpt: data changed since finalize() — re-run finalize() first");
+
     ikpt_ = ikpt;
 
     parent_->gkk().setDataView(KVecsView::Cartesian | KVecsView::Integer | KVecsView::Spherical);
@@ -76,6 +82,13 @@ auto Hamiltonian::Gradient::Callable::set_ikpt(int ikpt) -> void {
     parent_->gkk().validateKineticConsistency();
 
     ng_ = static_cast<int>(kv.kinetic.size());
+
+    // Cache hit — the Ylm engine and projector caches were built by an earlier
+    // set_ikpt(ikpt) under the same data generation (epoch), and a generation
+    // can only change via loadXxx() + finalize(), so they remain valid.  Only
+    // the GKK rebind above was needed.  NB: ikpt_ cannot serve as the hit key
+    // — the constructor assigns it before the first set_ikpt().
+    if (ikpt == cached_ikpt_ && parent_->epoch_ == epoch_at_build_) return;
 
     // --- Ylm engine (only when nonlocal projectors exist) --------------------
     if ((parent_->psp_features_ & static_cast<std::uint64_t>(PSPFeature::Nonlocal))
@@ -95,6 +108,63 @@ auto Hamiltonian::Gradient::Callable::set_ikpt(int ikpt) -> void {
             ylm_ang_grad_phi_data_.reserveNg(parent_->ng_max_);
         }
     }
+
+    // --- nonlocal projector caches (wavefunction-independent) ----------------
+    // β/β′/β/q (via q = |G+k|) depend on the k-point only, and spline
+    // interpolation is the expensive part — tabulate them once per k-point
+    // here so operator() (called once per band in matrix-element workloads)
+    // reads tables instead of re-interpolating. The structure factor is not
+    // cached at all: operator() builds a per-atom Separable StructureFactor
+    // on the fly (measured cheaper than maintaining cached state).
+    beta_grad_cache_.clear();
+    if (parent_->psp_features_ & static_cast<std::uint64_t>(PSPFeature::Nonlocal)) {
+        const auto& atom = parent_->atom();
+        beta_grad_cache_.resize(static_cast<std::size_t>(atom.ntyp));
+
+        for (auto&& type : atom.eachType()) {
+            const auto& ncp = parent_->ncpp(type.z);
+            auto& bc = beta_grad_cache_[static_cast<std::size_t>(type.ityp)];
+            int l_max = ncp.meta.l_max;
+            if (l_max >= 0) {
+                const auto& betaq_tables  = parent_->betaqTables(type.z);
+                const auto& dbetaq_tables = parent_->dbetaqTables(type.z);
+
+                for (int l = 0; l <= l_max; ++l) {
+                    auto pb = ncp.projectorBlock(l);
+                    if (pb.B.rows <= 0) continue;
+
+                    for (int ib = 0; ib < pb.B.rows; ++ib) {
+                        double lambda = pb.B[ib, ib];
+                        if (std::abs(lambda) < 1e-15) continue;
+
+                        double dbeta_at_0 = dbetaq_tables.interpolate(l, ib, 0.0);
+
+                        std::vector<double> beta_q(static_cast<std::size_t>(ng_));
+                        std::vector<double> dbeta_q(static_cast<std::size_t>(ng_));
+                        std::vector<double> beta_over_q(static_cast<std::size_t>(ng_));
+                        for (int ig = 0; ig < ng_; ++ig) {
+                            double q = kv.q[ig];
+                            beta_q[ig]  = betaq_tables.interpolate(l, ib, q);
+                            dbeta_q[ig] = dbetaq_tables.interpolate(l, ib, q);
+                            // β/q with the q→0 limit β′(0) folded in — avoids a
+                            // division per (m, atom) in the hot loop.
+                            beta_over_q[ig] = (q > 1e-12) ? beta_q[ig] / q : dbeta_at_0;
+                        }
+
+                        bc.push_back({l, ib, lambda,
+                                      std::move(beta_q), std::move(dbeta_q),
+                                      std::move(beta_over_q)});
+                    }
+                }
+            }
+
+            // (No per-atom structure factor state: types with no projectors
+            // simply contribute an empty beta_grad_cache_ entry, which
+            // operator() skips.)
+        }
+    }
+    cached_ikpt_ = ikpt;   // set only after the full rebuild (exception-safe hit key)
+    epoch_at_build_ = parent_->epoch_;
 }
 
 
@@ -117,6 +187,14 @@ void Hamiltonian::Gradient::Callable::operator()(
     std::span<const std::complex<double>> psi,
     GradHPsi out) const
 {
+    // Guard: parent data generation must match the one this Callable's engine
+    // and caches were built for — a loadXxx() + finalize() cycle since
+    // construction invalidates them.
+    if (!parent_->finalized_ || parent_->epoch_ != epoch_at_build_)
+        throw std::runtime_error(
+            "Gradient::Callable: Hamiltonian data changed since construction — "
+            "finalize() (if pending), then set_ikpt() to rebind");
+
     // Guard: ensure no external code changed GKK's loaded k-point since
     // construction (which would make our precomputed trig arrays and Ylm
     // engine inconsistent with the current GKK internal data).
@@ -178,51 +256,76 @@ void Hamiltonian::Gradient::Callable::operator()(
 
     const auto& atom = parent_->atom();
 
+    // --- phase-hoisted evaluation -------------------------------------------
+    //  Goal: keep complex×complex multiplication out of the hot G loops —
+    //  std::complex operator* carries a C99 Annex-G NaN fallback that
+    //  defeats vectorization, while real×complex is component-wise and
+    //  SIMD-friendly.
+    //
+    //  Per atom, the contribution to accumulate into out_α is (product
+    //  rule on the callable's expression, with g_α := ∂_α(β·Y_lm) ∈ ℝ;
+    //  S is k-free — the k-phase cancels between bra and ket of the
+    //  same-k action, so ∂_α[(β·Y_lm)·S] = g_α·S):
+    //      S · Σ_{l,m} λ · ( ⟨g_α·S|ψ⟩·(β·Y_lm) + ⟨(β·Y_lm)·S|ψ⟩·g_α )
+    //  with β·Y_lm = β(q)·Y_lm(q̂) ∈ ℝ the real form factor (tabulated per
+    //  (l,m) in beta_ylm_buf) and S the structure factor — the only complex
+    //  factor, appearing on both bra and ket side.
+    //
+    //  Regrouping to push complex work out of the channel loops:
+    //   1. Bra side: ⟨x·S|ψ⟩ = Σ_G x·(S*·ψ) for the real x ∈ {β·Y_lm, g_α}.
+    //      Fold S* into ψ once per atom; every inner product is then
+    //      real×complex.
+    //   2. Ket side: S is a common factor of every (l,m) channel — hoist it
+    //      out of the Σ_{l,m} and apply one complex rotation per atom and
+    //      direction instead of per channel per G.
+    //
+    //  Intermediates:
+    //      beta_ylm_buf, gx/gy/gz_buf — per-G β·Y_lm and g_α of the current
+    //          channel (real)
+    //      psi_rot   — per-G S*·ψ  (input side; rebuilt per atom)
+    //      inner, inner_dp_x/y/z — Σ_G x·psi_rot, one scalar per channel
+    //          for x = β·Y_lm and x = g_α
+    //      dvnl_acc_rot_x/y/z — per-G output side of direction α; zeroed
+    //          per atom, folded back once per atom: out_α += S·dvnl_acc_rot_α
+    auto ng_sz = static_cast<std::size_t>(ng_);
+    std::vector<std::complex<double>> psi_rot(ng_sz);
+    std::vector<std::complex<double>> dvnl_acc_rot_x(ng_sz),
+                                      dvnl_acc_rot_y(ng_sz),
+                                      dvnl_acc_rot_z(ng_sz);
+    std::vector<double> beta_ylm_buf(ng_sz), gx_buf(ng_sz), gy_buf(ng_sz), gz_buf(ng_sz);
+
     for (auto&& type : atom.eachType()) {
-        const auto& ncp = parent_->ncpp(type.z);
-        int l_max = ncp.meta.l_max;
-        if (l_max < 0) continue;
-
-        const auto& betaq_tables  = parent_->betaqTables(type.z);
-        const auto& dbetaq_tables = parent_->dbetaqTables(type.z);
-
-        // Precompute β(q) and β′(q) per (l, ib) — τ-independent, shared across atoms.
-        struct BetaGradCache { int l; int ib; double lambda; double dbeta_at_0; std::vector<double> beta_q; std::vector<double> dbeta_q; };
-        std::vector<BetaGradCache> beta_cache;
-        for (int l = 0; l <= l_max; ++l) {
-            auto pb = ncp.projectorBlock(l);
-            if (pb.B.rows <= 0) continue;
-
-            for (int ib = 0; ib < pb.B.rows; ++ib) {
-                double lambda = pb.B[ib, ib];
-                if (std::abs(lambda) < 1e-15) continue;
-
-                double dbeta_at_0 = dbetaq_tables.interpolate(l, ib, 0.0);
-
-                std::vector<double> beta_q(static_cast<std::size_t>(ng_));
-                std::vector<double> dbeta_q(static_cast<std::size_t>(ng_));
-                for (int ig = 0; ig < ng_; ++ig) {
-                    double q = kv.q[ig];
-                    beta_q[ig]  = betaq_tables.interpolate(l, ib, q);
-                    dbeta_q[ig] = dbetaq_tables.interpolate(l, ib, q);
-                }
-
-                beta_cache.push_back({l, ib, lambda, dbeta_at_0, std::move(beta_q), std::move(dbeta_q)});
-            }
-        }
+        // β/β′ tables come from the cache built in set_ikpt()
+        // (wavefunction-independent). An empty entry covers both l_max < 0
+        // and projector-free elements.
+        const auto& beta_cache = beta_grad_cache_[static_cast<std::size_t>(type.ityp)];
         if (beta_cache.empty()) continue;
 
         // Loop over atoms of this type
         for (auto&& ad : atom.eachTypeAtom(type.ityp)) {
-            auto tau = ad.coord;
+            // Per-atom Separable structure factor — three tiny 1D phase
+            // tables (≈ 3×(n_i+8) exps per atom per call, measured
+            // negligible); S_g is composed from them per G below. k-free:
+            // the exp(-i·2π·k·τ) phase cancels between the bra and ket
+            // projectors of the same-k gradient (and τ-translation
+            // invariance kills the ∂S/∂k product-rule terms as well).
+            StructureFactor sf(ad.coord, n1_, n2_, n3_);
 
-            // --- Structure factor ---
-            StructureFactor sf(tau, n1_, n2_, n3_);
-
-            std::vector<std::complex<double>> sf_vals(static_cast<std::size_t>(ng_));
+            // ψ_rot = S*·ψ — S is composed on the fly from the atom's
+            // Separable tables; all products are written with real components
+            // to stay vectorizable (std::complex multiplication carries a
+            // C99 Annex-G NaN fallback).
             for (int ig = 0; ig < ng_; ++ig) {
-                sf_vals[ig] = sf(kv.g_idx[ig], kv.kPoint);
+                auto S = sf(kv.g_idx[ig]);
+                auto p = psi[static_cast<std::size_t>(ig)];
+                psi_rot[static_cast<std::size_t>(ig)] = {
+                    S.real() * p.real() + S.imag() * p.imag(),
+                    S.real() * p.imag() - S.imag() * p.real()
+                };
             }
+            std::fill(dvnl_acc_rot_x.begin(), dvnl_acc_rot_x.end(), 0.0);
+            std::fill(dvnl_acc_rot_y.begin(), dvnl_acc_rot_y.end(), 0.0);
+            std::fill(dvnl_acc_rot_z.begin(), dvnl_acc_rot_z.end(), 0.0);
 
             for (const auto& bc : beta_cache) {
                 for (int m = -bc.l; m <= bc.l; ++m) {
@@ -230,63 +333,67 @@ void Hamiltonian::Gradient::Callable::operator()(
                     const auto& ylm_ang_grad_theta  = ylm_ang_grad_theta_data_.get(*engine_, bc.l, m);
                     const auto& ylm_ang_grad_phi    = ylm_ang_grad_phi_data_.get(*engine_, bc.l, m);
 
-                    // ------------------------------------------------------------------
-                    //  Per-G-vector shared computation (inlined by compiler at the
-                    //  two call sites below):
-                    //
-                    //    |p⟩      = β·Y_lm · S
-                    //    |∂p/∂k_α⟩ = ∇_α[β·Y_lm] · S          (per requested dir.)
-                    //
-                    // ------------------------------------------------------------------
-                    struct ProjG { std::complex<double> p, dp_x, dp_y, dp_z; };
-                    auto proj_at = [&](int ig) -> ProjG {
-                        double q = kv.q[ig];
-                        double beta_ylm = bc.beta_q[ig] * ylm[ig];
-                        double dbeta_q = bc.dbeta_q[ig];
-
-                        // β/q  with q→0 limit:  lim_{q→0} β(q)/q = β′(0)
-                        double beta_over_q = (q > 1e-12) ? bc.beta_q[ig] / q : bc.dbeta_at_0;
-
-                        // Spherical gradient components of β·Y_lm
-                        double grad_q     = dbeta_q * ylm[ig];
-                        double grad_theta = beta_over_q * ylm_ang_grad_theta[ig];
-                        double grad_phi   = beta_over_q * ylm_ang_grad_phi[ig];
-
-                        // Trig lookups for spherical→Cartesian rotation
-                        double s_th = sin_theta[ig], c_th = cos_theta[ig];
-                        double s_ph = sin_phi[ig],   c_ph = cos_phi[ig];
-
-                        auto S = sf_vals[ig];
-                        ProjG ret;
-                        ret.p = std::complex<double>(beta_ylm, 0.0) * S;
-                        if (need_x) ret.dp_x = std::complex<double>(
-                                        s_th * c_ph * grad_q + c_th * c_ph * grad_theta - s_ph * grad_phi, 0.0) * S;
-                        if (need_y) ret.dp_y = std::complex<double>(
-                                        s_th * s_ph * grad_q + c_th * s_ph * grad_theta + c_ph * grad_phi, 0.0) * S;
-                        if (need_z) ret.dp_z = std::complex<double>(
-                                        c_th * grad_q - s_th * grad_theta, 0.0) * S;
-                        return ret;
-                    };
-
-                    // Pass 1: inner products  ⟨p|ψ⟩  and  ⟨∂p/∂α|ψ⟩
+                    // Pass 1: real projector/gradient parts + inner products
+                    // (β/q comes from the cache, q→0 limit β′(0) folded in).
                     std::complex<double> inner = 0.0;
                     std::complex<double> inner_dp_x = 0.0, inner_dp_y = 0.0, inner_dp_z = 0.0;
                     for (int ig = 0; ig < ng_; ++ig) {
-                        auto [p, dp_x, dp_y, dp_z] = proj_at(ig);
-                        inner += std::conj(p) * psi[ig];
-                        if (need_x) inner_dp_x += std::conj(dp_x) * psi[ig];
-                        if (need_y) inner_dp_y += std::conj(dp_y) * psi[ig];
-                        if (need_z) inner_dp_z += std::conj(dp_z) * psi[ig];
+                        auto j = static_cast<std::size_t>(ig);
+                        double beta_ylm = bc.beta_q[j] * ylm[j];
+
+                        // Spherical gradient components of β·Y_lm
+                        double grad_q     = bc.dbeta_q[j] * ylm[j];
+                        double grad_theta = bc.beta_over_q[j] * ylm_ang_grad_theta[j];
+                        double grad_phi   = bc.beta_over_q[j] * ylm_ang_grad_phi[j];
+
+                        // Spherical→Cartesian rotation
+                        double s_th = sin_theta[j], c_th = cos_theta[j];
+                        double s_ph = sin_phi[j],   c_ph = cos_phi[j];
+
+                        double gx = s_th * c_ph * grad_q + c_th * c_ph * grad_theta - s_ph * grad_phi;
+                        double gy = s_th * s_ph * grad_q + c_th * s_ph * grad_theta + c_ph * grad_phi;
+                        double gz = c_th * grad_q - s_th * grad_theta;
+
+                        beta_ylm_buf[j] = beta_ylm;
+                        gx_buf[j] = gx;  gy_buf[j] = gy;  gz_buf[j] = gz;
+
+                        auto c = psi_rot[j];
+                        inner      += beta_ylm * c;
+                        inner_dp_x += gx * c;
+                        inner_dp_y += gy * c;
+                        inner_dp_z += gz * c;
                     }
 
-                    // Pass 2:  out_α += λ · (⟨∂p|ψ⟩·|p⟩ + ⟨p|ψ⟩·|∂p_α⟩)
-                    //         (product-rule structure visible in each expression)
+                    // Pass 2:  dvnl_acc_rot_α += λ · (⟨∂p/∂α|ψ⟩·(β·Y_lm) + ⟨p|ψ⟩·g_α)   (real × complex)
                     for (int ig = 0; ig < ng_; ++ig) {
-                        auto [p, dp_x, dp_y, dp_z] = proj_at(ig);
-                        if (need_x) out.x[ig] += bc.lambda * (inner_dp_x * p + inner * dp_x);
-                        if (need_y) out.y[ig] += bc.lambda * (inner_dp_y * p + inner * dp_y);
-                        if (need_z) out.z[ig] += bc.lambda * (inner_dp_z * p + inner * dp_z);
+                        auto j = static_cast<std::size_t>(ig);
+                        if (need_x) dvnl_acc_rot_x[j] += bc.lambda * (inner_dp_x * beta_ylm_buf[j] + inner * gx_buf[j]);
+                        if (need_y) dvnl_acc_rot_y[j] += bc.lambda * (inner_dp_y * beta_ylm_buf[j] + inner * gy_buf[j]);
+                        if (need_z) dvnl_acc_rot_z[j] += bc.lambda * (inner_dp_z * beta_ylm_buf[j] + inner * gz_buf[j]);
                     }
+                }
+            }
+
+            // Fold the phase back in — once per atom, not per (l,m).
+            // (real components: keeps the Annex-G branch out of the hot loop)
+            for (int ig = 0; ig < ng_; ++ig) {
+                auto j = static_cast<std::size_t>(ig);
+                auto S = sf(kv.g_idx[ig]);
+                double sr = S.real(), si = S.imag();
+                if (need_x) {
+                    const auto& a = dvnl_acc_rot_x[j];
+                    out.x[j] += std::complex<double>{sr * a.real() - si * a.imag(),
+                                                     sr * a.imag() + si * a.real()};
+                }
+                if (need_y) {
+                    const auto& a = dvnl_acc_rot_y[j];
+                    out.y[j] += std::complex<double>{sr * a.real() - si * a.imag(),
+                                                     sr * a.imag() + si * a.real()};
+                }
+                if (need_z) {
+                    const auto& a = dvnl_acc_rot_z[j];
+                    out.z[j] += std::complex<double>{sr * a.real() - si * a.imag(),
+                                                     sr * a.imag() + si * a.real()};
                 }
             }
         }

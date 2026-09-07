@@ -60,6 +60,7 @@ auto Hamiltonian::loadGKK(const std::string& path) -> void {
     std::println("[Hamiltonian] loading GKK: {}", full);
     gkk_.emplace(full);
     part2_done_ &= ~(PART2_GKK_WG | PART2_GKK_EIGEN);
+    finalized_ = false;
     checkConsistency();
 }
 
@@ -68,6 +69,7 @@ auto Hamiltonian::loadWG(const std::string& path, std::size_t cache_capacity) ->
     std::println("[Hamiltonian] loading WG: {}  (cache={})", full, cache_capacity);
     wg_.emplace(full, cache_capacity);
     part2_done_ &= ~PART2_GKK_WG;
+    finalized_ = false;
     checkConsistency();
 }
 
@@ -76,6 +78,7 @@ auto Hamiltonian::loadVR(const std::string& path) -> void {
     std::println("[Hamiltonian] loading VR: {}", full);
     vr_.emplace(full);
     part2_done_ &= ~PART2_VR_RHO;
+    finalized_ = false;
     checkConsistency();
 }
 
@@ -84,6 +87,7 @@ auto Hamiltonian::loadRHO(const std::string& path) -> void {
     std::println("[Hamiltonian] loading RHO: {}", full);
     rho_.emplace(full);
     part2_done_ &= ~PART2_VR_RHO;
+    finalized_ = false;
     checkConsistency();
 }
 
@@ -91,6 +95,7 @@ auto Hamiltonian::loadATOM(const std::string& path) -> void {
     auto full = resolve(path);
     std::println("[Hamiltonian] loading ATOM: {}", full);
     atom_.emplace(full);
+    finalized_ = false;
     checkConsistency();
 }
 
@@ -99,6 +104,7 @@ auto Hamiltonian::loadEIGEN(const std::string& path) -> void {
     std::println("[Hamiltonian] loading EIGEN: {}", full);
     eigen_.emplace(full);
     part2_done_ &= ~PART2_GKK_EIGEN;
+    finalized_ = false;
     checkConsistency();
 }
 
@@ -107,6 +113,7 @@ auto Hamiltonian::loadOCC(const std::string& path) -> void {
     std::println("[Hamiltonian] loading OCC: {}", full);
     occ_.emplace(full);
     // OCC does not participate in any Part 2 pair check.
+    finalized_ = false;
     checkConsistency();
 }
 
@@ -120,6 +127,7 @@ auto Hamiltonian::loadNCPP(const std::string& path) -> void {
     elements_.push_back({std::move(ncpp), std::nullopt});
     std::println("  loaded: {} ({} element(s) total)", name, elements_.size());
 
+    finalized_ = false;
     checkConsistency();
 }
 
@@ -386,6 +394,13 @@ auto Hamiltonian::finalize(std::initializer_list<ExtendedCheck> checks,
     // -------------------------------------------------------------------
     //  Done
     // -------------------------------------------------------------------
+
+    // Close the loading phase.  epoch_ marks a new data generation whenever
+    // any loadXxx() ran since the previous finalize — live Callables detect
+    // the bump (guard throws / set_ikpt rebuilds) instead of silently using
+    // stale caches.  Bumped last so a throwing finalize leaves both unchanged.
+    if (!finalized_) ++epoch_;
+    finalized_ = true;
 
     std::println("  done ({} element(s), omega={:.6f}, ng_max={}, l_max={})",
                  elements_.size(), omega, ng_max_, l_max_);
