@@ -132,10 +132,11 @@ auto main() -> int {
         }
 
         // Normalization invariant for EVERY band:
-        //     (Σ_i |up_i|² + |down_i|²) * Ω == 1
-        // PWmat stores ⟨ψ|ψ⟩ = 1/Ω, so the inner product over all coefficients
-        // (both spinor components, 1..ngtotnod of each record) times the cell
-        // volume must be exactly 1. This pins the record layout: reading
+        //     ⟨ψ|ψ⟩ == 1, i.e. (Σ_i |up_i|² + |down_i|²) * Ω == 1
+        // PWmat stores the raw coefficient sum only (ν = 1/Ω), so the sum over
+        // all coefficients (both spinor components, 1..ngtotnod of each record)
+        // needs the cell-volume factor to form the physical inner product, and
+        // that product must be exactly 1. This pins the record layout: reading
         // `down` from the wrong offset (the old capacity-boundary split) picks
         // up zero padding and breaks the sum. Bands are copied out for the
         // orthogonality check below (loadBand references are invalidated by
@@ -162,14 +163,15 @@ auto main() -> int {
             }
             if (std::abs(nu * volume - 1.0) > 1e-6) {
                 throw std::runtime_error("[SOC] band " + std::to_string(ib) +
-                    ": <psi|psi>*Omega != 1, got " + std::to_string(nu * volume));
+                    ": <psi|psi> != 1, got " + std::to_string(nu * volume));
             }
             band_up[ib].assign(w.up.begin(), w.up.end());
             band_down[ib].assign(w.down.begin(), w.down.end());
         }
 
         // Orthogonality: bands at one k-point are eigenvectors of the same
-        // Hermitian operator, so ⟨ψ_i|ψ_j⟩ * Ω == 0 for i != j. This also
+        // Hermitian operator, so ⟨ψ_i|ψ_j⟩ == 0 for i != j (the physical
+        // overlap — the raw coefficient sum × Ω). This also
         // validates the node-merged G-vector ordering shared by both spinor
         // components (a mis-merged layout gives O(1) overlaps).
         for (int i = 0; i < ms.nband; ++i) {
@@ -181,7 +183,7 @@ auto main() -> int {
                 }
                 if (std::abs(ip) * volume > 1e-6) {
                     throw std::runtime_error("[SOC] bands " + std::to_string(i) + "," +
-                        std::to_string(j) + " not orthogonal: |<i|j>|*Omega = " +
+                        std::to_string(j) + " not orthogonal: |<i|j>| = " +
                         std::to_string(std::abs(ip) * volume));
                 }
             }

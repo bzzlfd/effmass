@@ -77,7 +77,7 @@ auto main() -> int {
         for (int iband : test_bands_1) {
             auto psi = wg.loadBand(ikpt, iband).up;
 
-            // Wavefunction normalisation:  ⟨ψ|ψ⟩ × Ω  should ≈ 1
+            // Wavefunction normalisation:  ⟨ψ|ψ⟩  should ≈ 1  (norm² × Ω)
             double psi_norm2 = 0.0;
             for (int ig = 0; ig < ng; ++ig)
                 psi_norm2 += std::norm(psi[ig]);

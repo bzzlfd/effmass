@@ -55,3 +55,42 @@ double ax[3] = {lattice.A()[0][0], lattice.A()[1][0], lattice.A()[2][0]};
 | 能带索引 | `iband` |
 | 节点索引 | `inode` |
 | G 向量索引 | `ig` |
+
+---
+
+## [Convention-003] 波函数内积记号 ⟨a|b⟩ 与裸系数和 cdot
+
+### 问题
+
+系数向量上因此有两种"内积"：
+
+- 裸系数和 `Σ_ig conj(a[ig])·b[ig]` —— 纯线性代数的共轭点积，无物理度规；
+- 物理内积 `Ω·Σ_ig conj(a[ig])·b[ig]` —— 波函数在希尔伯特空间的真实内积。当对使用平面波和平面波系数表达的波函数做内积时, 相同的平面波共轭相乘才不会正交抵消, 在晶胞内的积分为 Ω, 权重为两个平面波系数的共轭乘积. 
+
+历史注释曾把 ⟨a|b⟩ 写成裸和（psi_derivative 早期版本），而 H_psi 调试输出与 momentK 测试按物理内积使用同一记号（"Ω-normalized"）——记号分裂曾是归一化 bug 的直接根源（progress.md 2026-08-27：Dirac 公式照字面翻译到非单位范数的存储向量时丢失归一化）。
+
+### 本项目的约定
+
+- **波函数上的 ⟨a|b⟩ 一律指物理内积**：⟨a|b⟩ = Ω·Σ_ig conj(a[ig])·b[ig]。
+- **裸系数和一律叫 `cdot(a, b)`**，不写 ⟨a|b⟩（BLAS zdotc 语义：共轭取第一个参数）。canonical 定义：`src/support/psi_derivative.cppm` 匿名 namespace。
+- Ω 不折入函数：调用点显式写 `cdot(a, b) * h.cellVolume()`。
+- 归一化文件波函数满足 ⟨ψ|ψ⟩ = 1；裸和是"离散范数²" ν = 1/Ω ≠ 1。
+- 推论：把 ⟨a|b⟩ 直接翻译成 `cdot` 而漏乘 Ω 的代码会 ν-缩放——review 时盯住 `cdot(` 调用点是否紧跟 `* omega`。
+
+### 例外（⟨·|·⟩ 不按物理内积理解）
+
+- `math.linalg`（CG）与 `docs/memo-cg.md`：抽象向量空间 ⟨r, r⟩ = Σ r*_i r_i，无度规；
+- KB 投影通道 ⟨p_i|ψ⟩（hamiltonian_callable / hamiltonian_gradient）：实×复的投影子系数，另一空间，不涉及 Ω；
+- ket-only 记号（H|ψ⟩、Q̂_E|x⟩）不涉及内积，不受约束；
+
+
+### 关键代码
+
+```cpp
+// src/support/psi_derivative.cppm
+auto cdot(std::span<const std::complex<double>> a,
+          std::span<const std::complex<double>> b) -> std::complex<double>;
+
+// ⟨a|b⟩ 的代码形态：
+std::complex<double> ov = cdot(a, b) * h.cellVolume();
+```

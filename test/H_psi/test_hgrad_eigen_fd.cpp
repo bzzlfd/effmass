@@ -86,7 +86,7 @@ auto main() -> int {
         double de_z_kin;       // kinetic z contribution  (Ha·Bohr)
         double delta_x;        // │HF_x − FD_x│
         double im_x;           // Im(⟨∂H/∂k_x⟩)
-        double norm_check;     // ⟨ψ|ψ⟩ × Ω  (should be ≈ 1)
+        double norm_check;     // ⟨ψ|ψ⟩  (should be ≈ 1; norm² × Ω)
         bool pass;
     };
     std::vector<Detail> details;
@@ -331,7 +331,7 @@ auto main() -> int {
         double cross1, cross2;  // perpendicular components  (Ha·Bohr)
         double delta_sym;       // |hf_dir - fd_x_ref|
         double im_dir;          // Im(⟨∂H/∂k_dir⟩)  (Ha·Bohr)
-        double psi_norm_check;  // ⟨ψ|ψ⟩ × Ω
+        double psi_norm_check;  // ⟨ψ|ψ⟩  (norm² × Ω)
         bool pass;
     };
     std::vector<SymmDetail> symm_details;
