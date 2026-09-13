@@ -11,6 +11,28 @@ export {
     };
 
     auto diagonalize_jacobi(std::span<const double> matrix, int n) -> DiagonalizeResult;
+
+    struct CGResult {
+        bool converged = false;
+        int iterations = 0;
+        double residual_norm = 0.0;
+    };
+
+    // Solve A·x = b by conjugate gradient for a Hermitian positive-definite A.
+    //
+    //   matvec — callable object computing the matrix-vector product A·v:
+    //            matvec(v, Av) writes A·v into the output span Av.
+    //            v and Av are spans of complex<double> of length n.
+    //   b      — right-hand side vector.
+    //   x      — initial guess on entry; overwritten with the solution.
+    template<typename MatVecCallable>
+    auto solve_conjugate_gradient(
+        MatVecCallable&& matvec,
+        std::span<const std::complex<double>> b,
+        std::span<std::complex<double>> x,
+        double tol = 1e-10,
+        int max_iter = 1000
+    ) -> CGResult;
 }
 
 
@@ -103,4 +125,85 @@ auto diagonalize_jacobi(std::span<const double> matrix, int n) -> DiagonalizeRes
     }
 
     return {std::move(eigenvalues), std::move(eigvecs), conv};
+}
+
+
+// =============================================================================
+//  Conjugate Gradient  —  solve A·x = b for Hermitian positive-definite A
+// =============================================================================
+
+template<typename MatVecCallable>
+auto solve_conjugate_gradient(
+    MatVecCallable&& matvec,
+    std::span<const std::complex<double>> b,
+    std::span<std::complex<double>> x,
+    double tol,
+    int max_iter
+) -> CGResult
+{
+    int n = static_cast<int>(b.size());
+    if (n == 0) return {true, 0, 0.0};
+
+    double b_norm2 = 0.0;
+    for (int i = 0; i < n; ++i)
+        b_norm2 += std::norm(b[i]);
+
+    // If RHS is zero, solution is zero
+    if (b_norm2 == 0.0) {
+        std::fill(x.begin(), x.end(), std::complex<double>{0.0, 0.0});
+        return {true, 0, 0.0};
+    }
+
+    // Allocate working vectors
+    std::vector<std::complex<double>> r(static_cast<std::size_t>(n));
+    std::vector<std::complex<double>> p(static_cast<std::size_t>(n));
+    std::vector<std::complex<double>> Ap(static_cast<std::size_t>(n));
+
+    // r₀ = b - A·x₀
+    matvec(x, Ap);
+    for (int i = 0; i < n; ++i)
+        r[i] = b[i] - Ap[i];
+
+    // p₀ = r₀
+    std::copy(r.begin(), r.end(), p.begin());
+
+    double r_norm2 = 0.0;
+    for (int i = 0; i < n; ++i)
+        r_norm2 += std::norm(r[i]);
+
+    int iter = 0;
+    for (; iter < max_iter; ++iter) {
+        double residual = std::sqrt(r_norm2 / b_norm2);
+        if (residual < tol) {
+            return {true, iter, residual};
+        }
+
+        // α = ⟨r, r⟩ / Re⟨p, A·p⟩
+        matvec(p, Ap);
+
+        std::complex<double> pAp = 0.0;
+        for (int i = 0; i < n; ++i)
+            pAp += std::conj(p[i]) * Ap[i];
+
+        double alpha = r_norm2 / std::real(pAp);
+
+        // x = x + α·p
+        // r = r - α·A·p
+        double new_r_norm2 = 0.0;
+        for (int i = 0; i < n; ++i) {
+            x[i] += alpha * p[i];
+            r[i] -= alpha * Ap[i];
+            new_r_norm2 += std::norm(r[i]);
+        }
+
+        double beta = new_r_norm2 / r_norm2;
+        r_norm2 = new_r_norm2;
+
+        // p = r + β·p
+        for (int i = 0; i < n; ++i)
+            p[i] = r[i] + beta * p[i];
+    }
+
+    double residual = std::sqrt(r_norm2 / b_norm2);
+    return {false, iter, residual};
 }
