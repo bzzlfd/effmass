@@ -247,15 +247,37 @@ $$S(g,k) = \exp(-i \cdot 2\pi \cdot (k+g) \cdot \tau)$$
 
 其中 $\tau$ 为原子位置（分数坐标），$k$ 为 k 点（分数坐标），$g$ 为整数 G 矢量三元组。
 
+## k 相位的抵消与接口分工
+
+$S$ 可分解为 k 相位与无 k 部分：
+
+$$S(g,k,\tau) = \varphi(k)\cdot S_g(g,\tau),\qquad \varphi(k)=\exp(-i2\pi k\cdot\tau),\quad S_g=\exp(-i2\pi g\cdot\tau)$$
+
+**同 k 点的算符作用（H|ψ⟩、∂H/∂k|ψ⟩、∂²H/∂k²|ψ⟩）只需要 $S_g$**。两条性质不同的论据——一条是代数验证，一条是物理必然：
+
+- **矩阵元视角（代数验证）**：$\langle G+k|V_{NL}|G'+k\rangle = \sum_a e^{-i2\pi(G-G')\tau_a}\,B(G)\,\lambda\,B(G')$，k 相位从不出现（$B=\beta(q)Y_{lm}$，k 依赖全部经由 $q=|G+k|$ 与 $(\theta,\phi)$）。这是"展开后恰好成对"的事后验证。
+- **平移对称性视角（物理必然）**：把全部原子平移同一格矢 $\tau_a \to \tau_a + R$ 得到的是**同一个晶体**，同 k 算符的矩阵元必须严格不变。若某处 k 相位未配对抵消，平移会带来形如 $e^{-i2\pi k\cdot R}$ 的因子（$k\cdot R\notin\mathbb{Z}$），同一个晶体会因原点标定的不同给出不同的 $H(k)$——不物理。因此抵消由对称性**强制**，无需展开计算。事实上单个投影子的平面波分量 $\langle G+k|p_a\rangle \propto e^{-i2\pi(k+G)\cdot\tau_a}$ 在此平移下**确实**获得 $e^{-i2\pi k\cdot R}$ 相位：k 相位本就不是晶体的性质，而是原子跟随函数在固定平面波基下的表示细节，只有 bra/ket 成对出现（即算符本身）才是物理量。
+
+对称性论证自动覆盖任意阶同 k 导数：$H(k)$ 作为 k 的函数在晶格平移下不变（$e^{-i2\pi(G-G')\cdot R}=1$ 对每个 k 成立，动能项无 τ 依赖），故 $\partial^n H/\partial k^n$ 同样不变——这正是 Gradient/Hessian 复用无 k $S_g$ 缓存的依据。作用形式下的具体体现：投影子 $|p_a\rangle = B\cdot\varphi_a\cdot S_g$（$B$ 实）在任意阶 k 导数的完整项中 $\varphi_a$ 与 $\overline{\varphi_a}$ 成对（$|\varphi_a|^2=1$），梯度情形 $\partial S/\partial k$ 项在 product-rule 两分支间抵消。
+
+接口对应：
+
+| 接口 | 返回 | 适用 |
+|------|------|------|
+| `operator()(g)` | $S_g$（无 k） | 同 k 点算符作用（主路径；Separable 模式下 3 次查表 + 2 次复数乘，零 exp） |
+| `k_phase(k)` | $\varphi(k)$ | 跨 k 矩阵元的相位比值 |
+| `operator()(g, k)` | $\varphi(k)\cdot S_g$ | 需要完整相位的场合 |
+
 ## 缓存策略
 
-**`CacheMode::None`** — 每次 `operator()(g, k)` 直接调用 `std::exp` 计算复数相位。适合原子数少、调用次数不频繁的场景。
+**`CacheMode::None`** — 每次求值直接调用 `std::exp` 计算复数相位。适合原子数少、调用次数不频繁的场景。
 
 **`CacheMode::Separable`**（默认）— 利用指数函数的可分离性将 3D 计算拆为 3 个 1D 查表：
 
 ```
-S(g,k) = exp(-i·2π·k·τ) × p_x[g.x] × p_y[g.y] × p_z[g.z]
-p_x[i] = exp(-i·2π·(i - n₁/2)·τ_x)
+S_g(g)  = p_x[g.x] × p_y[g.y] × p_z[g.z]
+S(g,k)  = k_phase(k) × S_g(g)
+p_x[i]  = exp(-i·2π·(i - n₁/2)·τ_x)
 ```
 
 缓存数组大小为 `n_i + 2·CACHE_BUFFER`（`CACHE_BUFFER = 4`），构造时通过 `buildCache()` 预计算全部 `p_x_, p_y_, p_z_`。G 矢量分量到索引的映射：
@@ -275,7 +297,13 @@ StructureFactor sf(tau, n1, n2, n3, StructureFactor::CacheMode::Separable);
 // None 模式：每次调用直接 exp
 StructureFactor sf(tau, n1, n2, n3, StructureFactor::CacheMode::None);
 
-// 计算 S(g, k)
+// 计算 S_g(g)（无 k，同 k 点算符作用的主路径）
+auto sg = sf(g);
+
+// k 相位单独取用（跨 k 矩阵元的相位比值）
+auto ratio = sf.k_phase(k2) * std::conj(sf.k_phase(k1));
+
+// 计算 S(g, k) = k_phase(k) × S_g(g)
 auto s = sf(g, k);
 
 // 更新原子位置（Separable 模式下自动重建缓存）

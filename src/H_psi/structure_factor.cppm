@@ -15,9 +15,22 @@ export {
 
 /// Structure factor S(g,k) = exp(-i·2π·(k+g)·τ) for the nonlocal pseudopotential.
 ///
+/// It factorizes into a k-dependent phase and a k-free part:
+///     S(g,k,τ) = φ(k) · S_g(g,τ),   φ(k) = exp(-i·2π·k·τ),   S_g = exp(-i·2π·g·τ)
+///
+/// Which part a caller needs:
+///   • Same-k operator actions (H|ψ⟩, ∂H/∂k|ψ⟩, ∂²H/∂k²|ψ⟩ …) need only S_g:
+///     in the KB matrix element ⟨G+k|V_NL|G'+k⟩ = Σ_a e^{-i2π(G-G')τ_a}·B(G)λB(G')
+///     the k-phase cancels between the bra and ket projectors (φ·φ* = 1), and
+///     τ-translation invariance kills every ∂S/∂k term of the product rule.
+///     → use operator()(g) (k-free; no exp per call in Separable mode).
+///   • Cross-k matrix elements ⟨ψ_{k2}|V_NL|ψ_{k1}⟩ need the phase *ratio*
+///     φ(k2)·φ(k1)* = exp(-i·2π·(k2-k1)·τ)  — combine k_phase() evaluations.
+///   • operator()(g,k) returns the full phase φ(k)·S_g(g).
+///
 /// Two modes:
-///   None      — operator() computes directly via complex exp (no caching).
-///   Separable — operator() uses precomputed 1D phase tables of size n1×n2×n3,
+///   None      — evaluations compute directly via complex exp (no caching).
+///   Separable — evaluations use precomputed 1D phase tables of size n1×n2×n3,
 ///               exploiting the identity
 ///                 exp(-i·2π·(k+g)·τ) = exp(-i·2π·k·τ)
 ///                                     × exp(-i·2π·g_x·τ_x)
@@ -27,7 +40,7 @@ export {
 /// In Separable mode the cache stores:
 ///   p_x[i] = exp(-i·2π·(G_x)·τ_x)   G_x = i - n1/2 - B,  B = CACHE_BUFFER
 ///   (p_y, p_z similarly)
-/// so that S(g,k) = exp(-i·2π·k·τ) × p_x[g.x + n1/2 + B] × p_y[g.y + n2/2 + B] × p_z[g.z + n3/2 + B]
+/// so that S_g(g) = p_x[g.x + n1/2 + B] × p_y[g.y + n2/2 + B] × p_z[g.z + n3/2 + B]
 /// with G-vector components from the centered integer convention (e.g. GKK integer view).
 class StructureFactor {
 public:
@@ -46,7 +59,17 @@ public:
         CacheMode mode = CacheMode::Separable
     );
 
-    /// S(g, k) = exp(-i·2π·(k+g)·τ)
+    /// S_g(g) = exp(-i·2π·g·τ) — k-free part.
+    /// The only part needed by same-k operator actions (see class doc).
+    auto operator()(vector3d<int> g) const -> std::complex<double>;
+
+    /// φ(k) = exp(-i·2π·k·τ) — k-dependent phase alone.
+    /// For cross-k matrix elements: ⟨ψ_{k2}|V_NL|ψ_{k1}⟩ pairs projectors as
+    /// S_g(g)·S_g(g')* × φ(k2)·φ(k1)*.
+    auto k_phase(vector3d<double> k) const -> std::complex<double>;
+
+    /// S(g, k) = φ(k) · S_g(g) = exp(-i·2π·(k+g)·τ)
+    /// — the full phase, composed of the two factor evaluations above.
     auto operator()(vector3d<int> g, vector3d<double> k) const -> std::complex<double>;
 
     /// Reset atomic position τ (fractional coordinates).
@@ -89,6 +112,36 @@ StructureFactor::StructureFactor(
     }
 }
 
+auto StructureFactor::operator()(vector3d<int> g) const -> std::complex<double>
+{
+    if (mode_ == CacheMode::None) {
+        double arg = -2.0 * std::numbers::pi
+                   * (g.x * tau_.x + g.y * tau_.y + g.z * tau_.z);
+        return std::exp(std::complex<double>(0, arg));
+    }
+
+    // Separable mode:  S_g(g) = p_x[g.x + n1/2 + B] × p_y[g.y + n2/2 + B] × p_z[g.z + n3/2 + B]
+    //
+    // Precondition: g components stay within the buffered range,
+    //   g ∈ [-n/2 - B, n/2 - 1 + B], guaranteed by the caller.
+    auto ix = cacheIndex(g.x, n1_);
+    auto iy = cacheIndex(g.y, n2_);
+    auto iz = cacheIndex(g.z, n3_);
+
+    assert(ix < p_x_.size());
+    assert(iy < p_y_.size());
+    assert(iz < p_z_.size());
+
+    return p_x_[ix] * p_y_[iy] * p_z_[iz];
+}
+
+auto StructureFactor::k_phase(vector3d<double> k) const -> std::complex<double>
+{
+    double arg = -2.0 * std::numbers::pi
+               * (k.x * tau_.x + k.y * tau_.y + k.z * tau_.z);
+    return std::exp(std::complex<double>(0, arg));
+}
+
 auto StructureFactor::operator()(
     vector3d<int> g,
     vector3d<double> k) const -> std::complex<double>
@@ -101,25 +154,7 @@ auto StructureFactor::operator()(
         return std::exp(std::complex<double>(0, arg));
     }
 
-    // Separable mode:
-    //   exp(-i·2π·k·τ) × p_x[g.x + n1/2 + B] × p_y[g.y + n2/2 + B] × p_z[g.z + n3/2 + B]
-    //   where B = CACHE_BUFFER.
-    //
-    // Precondition: g components stay within the buffered range,
-    //   g ∈ [-n/2 - B, n/2 - 1 + B], guaranteed by the caller.
-    double kd = -2.0 * std::numbers::pi
-              * (k.x * tau_.x + k.y * tau_.y + k.z * tau_.z);
-    auto kp = std::exp(std::complex<double>(0, kd));
-
-    auto ix = cacheIndex(g.x, n1_);
-    auto iy = cacheIndex(g.y, n2_);
-    auto iz = cacheIndex(g.z, n3_);
-
-    assert(ix < p_x_.size());
-    assert(iy < p_y_.size());
-    assert(iz < p_z_.size());
-
-    return kp * p_x_[ix] * p_y_[iy] * p_z_[iz];
+    return k_phase(k) * (*this)(g);
 }
 
 auto StructureFactor::reset_tau(vector3d<double> tau) -> void {

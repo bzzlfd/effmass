@@ -139,6 +139,85 @@ auto main() -> int {
             std::println("PASS: reset_tau rebuilds cache in Separable mode");
         }
 
+        // 7. k-free operator()(g): equals operator()(g, k=0) and the manual
+        //    exp(-i·2π·g·τ), in both cache modes
+        {
+            const auto& g_idx = kv.g_idx;
+            int ng = static_cast<int>(g_idx.size());
+            vector3d<double> tau{0.125, 0.25, 0.375};
+            StructureFactor sf_sep(tau, n1, n2, n3, StructureFactor::CacheMode::Separable);
+            StructureFactor sf_none(tau, 0, 0, 0, StructureFactor::CacheMode::None);
+            vector3d<double> k0{0.0, 0.0, 0.0};
+
+            for (int ig = 0; ig < std::min(ng, 50); ++ig) {
+                auto sep_kfree  = sf_sep(g_idx[ig]);
+                auto none_kfree = sf_none(g_idx[ig]);
+                auto via_k0     = sf_sep(g_idx[ig], k0);
+
+                double arg = -2.0 * std::numbers::pi
+                           * (g_idx[ig].x * 0.125 + g_idx[ig].y * 0.25 + g_idx[ig].z * 0.375);
+                std::complex<double> expected(std::cos(arg), std::sin(arg));
+
+                if (std::abs(sep_kfree - none_kfree) > eps
+                    || std::abs(sep_kfree - via_k0) > eps
+                    || std::abs(sep_kfree - expected) > eps) {
+                    std::println("FAIL: k-free S_g mismatch at ig={}: sep=({},{}), none=({},{}), "
+                                 "k=0 path=({},{}), manual=({},{})",
+                                 ig, sep_kfree.real(), sep_kfree.imag(),
+                                 none_kfree.real(), none_kfree.imag(),
+                                 via_k0.real(), via_k0.imag(),
+                                 expected.real(), expected.imag());
+                    return 1;
+                }
+            }
+            std::println("PASS: k-free operator()(g) consistent across modes and manual");
+        }
+
+        // 8. Factorization identity:  S(g,k) = k_phase(k) · S_g(g)
+        {
+            const auto& g_idx = kv.g_idx;
+            vector3d<double> tau{0.125, 0.25, 0.375};
+            StructureFactor sf(tau, n1, n2, n3, StructureFactor::CacheMode::Separable);
+
+            std::vector<vector3d<double>> kvecs{
+                {0.0, 0.0, 0.0}, {0.1, 0.2, 0.3}, {-0.25, 0.5, 0.125}, {0.333, -0.111, 0.077}
+            };
+            for (const auto& k : kvecs) {
+                auto phi = sf.k_phase(k);
+                for (int ig = 0; ig < std::min(static_cast<int>(g_idx.size()), 20); ++ig) {
+                    auto full = sf(g_idx[ig], k);
+                    auto fact = phi * sf(g_idx[ig]);
+                    if (std::abs(full - fact) > eps) {
+                        std::println("FAIL: factorization S(g,k) != k_phase(k)*S_g(g) at k=({},{},{}), ig={}",
+                                     k.x, k.y, k.z, ig);
+                        return 1;
+                    }
+                }
+            }
+            std::println("PASS: S(g,k) = k_phase(k) · S_g(g)");
+        }
+
+        // 9. Cross-k phase ratio:  k_phase(k2)·k_phase(k1)*  =  exp(-i·2π·(k2-k1)·τ)
+        //    (the only k-dependent object a ⟨ψ_{k2}|V_NL|ψ_{k1}⟩ matrix element needs)
+        {
+            vector3d<double> tau{0.125, 0.25, 0.375};
+            StructureFactor sf(tau, n1, n2, n3, StructureFactor::CacheMode::Separable);
+
+            vector3d<double> k1{0.1, -0.2, 0.3};
+            vector3d<double> k2{-0.05, 0.15, 0.42};
+            auto ratio = sf.k_phase(k2) * std::conj(sf.k_phase(k1));
+
+            double arg = -2.0 * std::numbers::pi
+                       * ((k2.x - k1.x) * 0.125 + (k2.y - k1.y) * 0.25 + (k2.z - k1.z) * 0.375);
+            std::complex<double> expected(std::cos(arg), std::sin(arg));
+            if (std::abs(ratio - expected) > eps) {
+                std::println("FAIL: k-phase ratio mismatch: got ({},{}), expected ({},{})",
+                             ratio.real(), ratio.imag(), expected.real(), expected.imag());
+                return 1;
+            }
+            std::println("PASS: k_phase(k2)·k_phase(k1)* = exp(-i·2π·(k2-k1)·τ)");
+        }
+
         std::println("PASS: StructureFactor section complete");
     }
 
