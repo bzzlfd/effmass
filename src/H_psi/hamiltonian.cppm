@@ -120,7 +120,9 @@ struct HessHPsi {
 
         // --- step-by-step loading (relative paths resolved against base_dir_) ---
         auto loadGKK(const std::string& path) -> void;
-        auto loadWG(const std::string& path) -> void;
+        /// \param path           path to OUT.WG file
+        /// \param cache_capacity  number of (ikpt,iband) entries to cache for WG (default 4)
+        auto loadWG(const std::string& path, std::size_t cache_capacity = 4) -> void;
         auto loadVR(const std::string& path) -> void;
         auto loadRHO(const std::string& path) -> void;
         auto loadATOM(const std::string& path) -> void;

@@ -63,10 +63,10 @@ auto Hamiltonian::loadGKK(const std::string& path) -> void {
     checkConsistency();
 }
 
-auto Hamiltonian::loadWG(const std::string& path) -> void {
+auto Hamiltonian::loadWG(const std::string& path, std::size_t cache_capacity) -> void {
     auto full = resolve(path);
-    std::println("[Hamiltonian] loading WG: {}", full);
-    wg_.emplace(full);
+    std::println("[Hamiltonian] loading WG: {}  (cache={})", full, cache_capacity);
+    wg_.emplace(full, cache_capacity);
     part2_done_ &= ~PART2_GKK_WG;
     checkConsistency();
 }
