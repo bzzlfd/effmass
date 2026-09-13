@@ -75,6 +75,9 @@ auto main() -> int {
                 );
             }
         }
+        // Proves: Σₖ wₖ = 1 — k-point weights are normalized, as required for
+        // Brillouin-zone averages ⟨A⟩ = Σₖ wₖ·A(k).
+        // (1e-12 ≫ double rounding noise, ≪ any real defect)
         if (std::abs(sum_weight - 1.0) > 1e-12) {
             throw std::runtime_error("sum(kpt_weight) mismatch: expected 1.0, got " + std::to_string(sum_weight));
         }
@@ -89,12 +92,14 @@ auto main() -> int {
         EIGEN eig_nonlocal("test/data_scf/OUT.EIGEN");
         OCC occ("test/data_scf/OUT.OCC");
 
+        // Proves: nkpt(OCC) = nkpt(EIGEN) — one calculation, one k-mesh
         if (occ.meta.nkpt != eig_nonlocal.meta.nkpt) {
             throw std::runtime_error(
                 "nkpt mismatch: OCC=" + std::to_string(occ.meta.nkpt)
                 + " EIGEN=" + std::to_string(eig_nonlocal.meta.nkpt)
             );
         }
+        // Proves: nband(OCC) = nband(EIGEN) — same band set in both files
         if (occ.meta.nband != eig_nonlocal.meta.nband) {
             throw std::runtime_error(
                 "nband mismatch: OCC=" + std::to_string(occ.meta.nband)
@@ -102,7 +107,8 @@ auto main() -> int {
             );
         }
 
-        // k-point vectors: EIGEN full-precision, OCC rounded to 4 dp
+        // Proves: kᵢ(OCC) = kᵢ(EIGEN) — both files record the same k-mesh
+        // (EIGEN full precision, OCC rounded to 4 dp → tolerance 1e-4)
         for (int ik = 0; ik < occ.meta.nkpt; ++ik) {
             if (std::abs(eig_nonlocal.kpt_vec[ik].x - occ.kpt_vec[ik].x) > 1e-4) {
                 throw std::runtime_error(
@@ -121,7 +127,8 @@ auto main() -> int {
             }
         }
 
-        // Energies: EIGEN (Hartree) → eV vs OCC (eV, rounded to 4 dp)
+        // Proves: Eᵢₖ(EIGEN) = Eᵢₖ(OCC) — the same band energies in both files
+        // (EIGEN Hartree → eV; OCC eV rounded to 4 dp → tolerance 1e-3)
         for (int ik = 0; ik < occ.meta.nkpt; ++ik) {
             for (int ib = 0; ib < occ.meta.nband; ++ib) {
                 double eig_ev = eig_nonlocal[ib, ik] * HARTREE_TO_EV;
@@ -153,11 +160,11 @@ auto main() -> int {
                 throw std::runtime_error("OCC nband mismatch: expected 26, got " + std::to_string(occ.meta.nband));
             }
 
-            // kpt_vec consistency: both EIGEN and OCC use the same k-mesh
+            // Proves: kᵢ(OCC) = kᵢ(EIGEN) — one shared k-mesh, checked via
+            // OCC's own kpt_vec (OCC rounded to 4 dp → tolerance 1e-4)
             if (occ.kpt_vec.size() != 10) {
                 throw std::runtime_error("OCC kpt_vec size mismatch");
             }
-            // OCC k-point coordinates are rounded to 4 dp, so tolerance is 1e-4
             for (int ik = 0; ik < occ.meta.nkpt; ++ik) {
                 if (std::abs(eig_nonlocal.kpt_vec[ik].x - occ.kpt_vec[ik].x) > 1e-4) {
                     throw std::runtime_error("OCC kpt_vec[" + std::to_string(ik) + "].x mismatch");
@@ -170,7 +177,7 @@ auto main() -> int {
                 }
             }
 
-            // Occupations should be non-negative
+            // Proves: fᵢₖ ≥ 0 — occupations are never negative
             for (int ik = 0; ik < occ.meta.nkpt; ++ik) {
                 for (int ib = 0; ib < occ.meta.nband; ++ib) {
                     double occ_val = occ.occupation(ib, ik);
@@ -199,6 +206,8 @@ auto main() -> int {
                     + std::to_string(occ_spin2.meta.islda)
                 );
             }
+            // Proves: nkpt(spin2) = nkpt(spin1) — spin polarization does not
+            // change the k-mesh
             if (occ_spin2.meta.nkpt != occ.meta.nkpt) {
                 throw std::runtime_error(
                     "OCC spin2 nkpt mismatch: expected " + std::to_string(occ.meta.nkpt)
@@ -212,7 +221,7 @@ auto main() -> int {
                 );
             }
 
-            // kpt_vec: same k-mesh as non-spin OCC
+            // Proves: k(σ=0) = k(σ=1) — both spin channels share the k-mesh
             if (occ_spin2.kpt_vec.size() != occ.meta.nkpt) {
                 throw std::runtime_error("OCC spin2 kpt_vec size mismatch");
             }
@@ -227,7 +236,7 @@ auto main() -> int {
                 }
             }
 
-            // Occupations non-negative for both spins
+            // Proves: fᵢₖσ ≥ 0 for both spin channels σ
             for (int is = 0; is < 2; ++is) {
                 for (int ik = 0; ik < occ_spin2.meta.nkpt; ++ik) {
                     for (int ib = 0; ib < occ_spin2.meta.nband; ++ib) {
@@ -242,7 +251,9 @@ auto main() -> int {
                 }
             }
 
-            // Spin 0 and spin 1 data should differ somewhere
+            // Proves: ∃(iₖ): E↑(iₖ) ≠ E↓(iₖ) — the system is genuinely
+            // spin-polarized; identical channels would mean the spin
+            // dimension was misread or the data is unpolarized
             bool found_difference = false;
             for (int ik = 0; ik < occ_spin2.meta.nkpt && !found_difference; ++ik) {
                 for (int ib = 0; ib < occ_spin2.meta.nband && !found_difference; ++ib) {
