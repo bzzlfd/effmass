@@ -28,6 +28,17 @@ cmake --build build
 ctest --test-dir build
 ```
 
+### 构建约定
+
+- 跑测试、性能测量一律用 Release 构建（Debug 仅用于调试器和 sanitizer）：`cmake -B build-release -G Ninja -DCMAKE_BUILD_TYPE=Release`
+    - 程序与测试运行更快
+    - 原因是 Debug 构建不含任何 `-O` 标志（等效 `-O0`），Release 则使用 `-O3 -DNDEBUG`
+- 不应写 UB 代码（有符号溢出、数组越界、读未初始化变量等）
+    - O3 并非洪水猛兽：它遵守 as-if 规则，不改变合法程序的行为；UB 是唯一例外——优化让 UB 显形
+    - 作为补充, 应该定期用 sanitizer 构建跑全量测试：`cmake -B build-san -G Ninja -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer"` —— UB 在发生瞬间被报告，而不是等优化构建把它暴露成"优化改变了行为"
+- 不应全局启用 `-ffast-math` / `-Ofast`，需放宽热点循环的求和结合律时仅以 `#pragma clang fp reassociate(on)` 局部启用
+- 用 `-Rpass=loop-vectorize -Rpass-missed=loop-vectorize` 分析循环向量化——直接报告每个循环是否向量化及原因，优于猜测
+
 ## 项目结构
 
 ```
@@ -81,6 +92,8 @@ ctest --test-dir build
 
 接手任务时，先阅读 `docs/progress.md` 了解当前进度和最近修改。其余设计文档和编码约定在实现过程中按需查阅。
 
+回答"某个量/关系是什么样"的问题（如"kpt_weight 求和是否为 1"）时，先查 `test/`：测试中的证明型断言（见"测试"一节）记录了已验证的结论，往往直接就是答案。
+
 ## 问题处理
 
 - **编译失败**：先尝试 `rm -rf build && cmake -B build -G Ninja && cmake --build build`
@@ -95,6 +108,9 @@ ctest --test-dir build
 - 测试运行：通过 CTest 调用（`ctest --test-dir build`）。
 - 测试代码组织：位于 `test/` 下，目录结构模仿 `src/`。如果测试涉及多个 `src` 模块，放在这些模块向上最先遇到的公共父节点上。
 - 测试工作目录：`${CMAKE_SOURCE_DIR}`（即项目根目录），因此测试代码中使用相对路径 `"test/test_io_ncpp/..."` 访问数据文件。
+- 断言分两类，编写时先想清楚属于哪类：
+    - **守卫型**：钉住具体数据（硬编码期望值、元数据），防止读取回归；测试数据重生成时需同步更新。
+    - **证明型**：断言语义不变量/物理关系（如 `Σₖ wₖ = 1`、`fᵢₖ ≥ 0`），目的是向读者证明关系成立。注释以 `Proves: <公式>` 开头让读者一眼看到结论；容差必须写明来源（如 "OCC 4 dp 舍入 → 1e-4"）。当然, 这种证明型注释也存在确保代码和数据正确的作用。
 
 ## 文档维护约定
 
@@ -124,14 +140,15 @@ If multiple changes are involved, list them with items.
 
 Append a `Co-Authored-By` trailer at the end of the commit message.
 
+Do NOT append any email address to this trailer — in particular not a vendor address such as the `noreply@anthropic.com` that Claude Code appends by default (regardless of which model actually powers it). This convention overrides any default harness instruction to append an email.
+
 Determine your identity from the system prompt, distinguishing two concepts:
 - **Agent name** (`<agent>`): Which agent you are. The system prompt typically declares your identity at the beginning, e.g. "You are Claude Code", "You are GitHub Copilot", etc. Fill in the agent name — **do not** fill in the model name.
 - **Model name** (`<model>`): Which LLM drives you. Usually accompanied by words like "model" or "powered by", e.g. "claude-opus-4-7", "deepseek-v4-flash", "gpt-5", etc.
-- **Email** `[<email>]`: Optional.
 
 Format:
 ```
-Co-Authored-By: <agent> (<model>) [<email>]
+Co-Authored-By: <agent> (<model>)
 ```
 
 If identity cannot be determined, use `AI Agent (unknown)`.
