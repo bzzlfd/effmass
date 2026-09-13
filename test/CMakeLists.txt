@@ -89,3 +89,8 @@ add_test(NAME test-hpsi-eigen COMMAND test-hpsi-eigen WORKING_DIRECTORY ${CMAKE_
 add_executable(test-hgrad-eigen-fd H_psi/test_hgrad_eigen_fd.cpp)
 target_link_libraries(test-hgrad-eigen-fd PRIVATE H_psi)
 add_test(NAME test-hgrad-eigen-fd COMMAND test-hgrad-eigen-fd WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+
+# ∂H/∂k matrix elements vs OUT.momentK file data
+add_executable(test-hgrad-momentk H_psi/test_hgrad_momentK.cpp)
+target_link_libraries(test-hgrad-momentk PRIVATE H_psi)
+add_test(NAME test-hgrad-momentk COMMAND test-hgrad-momentk WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
