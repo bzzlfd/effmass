@@ -91,6 +91,7 @@ target_sources(H_psi
             src/H_psi/hamiltonian.cppm
             src/H_psi/structure_factor.cppm
             src/support/density.cppm
+            src/support/psi_derivative.cppm
     PRIVATE
         src/H_psi/hamiltonian.cpp
         src/H_psi/hamiltonian_callable.cpp

@@ -200,6 +200,15 @@ auto Hamiltonian::occ() const -> const OCC& {
     return *occ_;
 }
 
+auto Hamiltonian::lattice() const -> const Lattice& {
+    if (!canonical_lattice_) throw std::runtime_error("Hamiltonian: lattice not loaded");
+    return *canonical_lattice_;
+}
+
+auto Hamiltonian::cellVolume() const -> double {
+    return lattice().volume();
+}
+
 // -------------------------------------------------------------------------
 //  NCPP  /  β-table  accessors
 // -------------------------------------------------------------------------
@@ -274,6 +283,13 @@ auto Hamiltonian::d2betaqTables(int atomic_number) const -> const D2BetaqTables&
 
 auto Hamiltonian::finalize(std::initializer_list<ExtendedCheck> checks,
                            std::uint64_t psp_features) -> void {
+    // Re-run the lightweight consistency checks whenever finalize() is closing
+    // a freshly (re)opened loading phase.  In particular, the lattice is set
+    // and cross-checked here against every loaded file, so cellVolume() and
+    // lattice() are guaranteed to expose a validated cell.
+    if (!finalized_) {
+        checkConsistency();
+    }
     if (!canonical_lattice_) throw std::runtime_error("finalize: no lattice loaded");
 
     // -------------------------------------------------------------------

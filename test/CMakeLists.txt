@@ -94,3 +94,8 @@ add_test(NAME test-hgrad-eigen-fd COMMAND test-hgrad-eigen-fd WORKING_DIRECTORY 
 add_executable(test-hgrad-momentk H_psi/test_hgrad_momentK.cpp)
 target_link_libraries(test-hgrad-momentk PRIVATE H_psi)
 add_test(NAME test-hgrad-momentk COMMAND test-hgrad-momentk WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+
+# Psi derivative (support.psi_derivative) — explicit-sum + CG-remainder primitives
+add_executable(test-support-psi-derivative support/test_psi_derivative.cpp)
+target_link_libraries(test-support-psi-derivative PRIVATE H_psi)
+add_test(NAME test-support-psi-derivative COMMAND test-support-psi-derivative WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})

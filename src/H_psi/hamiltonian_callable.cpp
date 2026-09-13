@@ -325,7 +325,7 @@ void Hamiltonian::Callable::operator()(
 
 #if HPSI_DEBUG >= 2
             double dbg_nl_this_atom = 0.0;
-            double vol = parent_->gkk().meta.lattice.volume();
+            double vol = parent_->lattice().volume();
             std::println("[HPSI_DEBUG:2]   atom {}#{} tau=({:.6f},{:.6f},{:.6f})",
                          parent_->ncpp(type.z).meta.element, type.ityp,
                          ad.coord.x, ad.coord.y, ad.coord.z);
@@ -422,7 +422,7 @@ void Hamiltonian::Callable::operator()(
         dbg_e_total += std::conj(psi[ig]) * hpsi[ig];
     }
 
-    double vol = parent_->gkk().meta.lattice.volume();
+    double vol = parent_->lattice().volume();
 
     // True expectation values (include cell volume)
     double exp_psi   = dbg_psi_norm2 * vol;          // ⟨ψ|ψ⟩  — should be 1

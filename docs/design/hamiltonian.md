@@ -105,6 +105,8 @@ auto& occ = h.occ();
 2. 因为 loadXxx 的不确定性，有些 Hamiltonian 的成员变量不方便在 load 时初始化，在这里初始化
 3. Extended consistency checks
 
+当 `loadXxx()` 重新打开了加载阶段（`finalized_ == false`）时，`finalize()` 会先调用 `checkConsistency()`，重新执行 Part 1/Part 2 轻量检查；其中 lattice 基准值会在此时再次设定/比对，保证 `lattice()`/`cellVolume()` 的可用性建立在已验证的一致数据上。无 load 介入的重复 `finalize()` 不重复这些轻量检查。
+
 **生命周期状态机（`finalized_` + `epoch_`）：**
 
 - 每个 `loadXxx()` 清除 `finalized_`（重新打开加载阶段）；
@@ -166,7 +168,7 @@ use(*canonical_lattice_);
 | `kpt_vec` | GKK, EIGEN, OCC | k 点坐标（分数坐标） |
 
 **新量放置指南**：当一个物理量在 ≥ 2 个文件中出现，且 H|ψ⟩ 计算需要访问它时，应：
-1. 在 `hamiltonian.cppm` 中添加 `std::optional<T> canonical_` 成员
+1. 在 `hamiltonian.cppm` 中添加 `std::optional<T> canonical_` 成员；需要对外提供时，再加 `xxx()`/`hasXxx()` 公共查询接口（如 `canonical_lattice_` → `lattice()`/`hasLattice()`）
 2. 在 `checkPart1()` 中添加设定/比对逻辑
 3. 内部代码通过 `canonical_*` 而非文件对象的元数据访问该量
 

@@ -15,7 +15,7 @@ auto main() -> int {
     {
         Hamiltonian h;
         if (h.hasGKK() || h.hasWG() || h.hasVR() ||
-            h.hasATOM() || h.hasEIGEN())
+            h.hasATOM() || h.hasEIGEN() || h.hasLattice())
         {
             std::println("FAIL: default-constructed Hamiltonian should have no data");
             return 1;
@@ -30,8 +30,14 @@ auto main() -> int {
         Hamiltonian h("test/data_scf");
         h.loadATOM("atom.config");
         if (!h.hasATOM()) { std::println("FAIL: ATOM not loaded"); return 1; }
+        if (!h.hasLattice()) { std::println("FAIL: lattice should be set by ATOM"); return 1; }
         if (h.hasGKK())  { std::println("FAIL: GKK should not be loaded yet"); return 1; }
-        std::println("PASS: ATOM loaded, GKK absent");
+        if (h.lattice().volume() <= 0.0) { std::println("FAIL: ATOM lattice volume must be positive"); return 1; }
+        if (std::abs(h.cellVolume() - h.lattice().volume()) > 1e-12) {
+            std::println("FAIL: cellVolume() must equal lattice().volume()");
+            return 1;
+        }
+        std::println("PASS: ATOM loaded, lattice/cellVolume available, GKK absent");
     }
 
     {
@@ -117,6 +123,14 @@ auto main() -> int {
             std::println("FAIL: nkpt mismatch after loadFromDirectory");
             return 1;
         }
+        if (std::abs(h.cellVolume() - h.lattice().volume()) > 1e-12) {
+            std::println("FAIL: cellVolume() must equal lattice().volume()");
+            return 1;
+        }
+        if (std::abs(h.lattice().volume() - h.gkk().meta.lattice.volume()) > 1e-12) {
+            std::println("FAIL: Hamiltonian lattice must match GKK lattice");
+            return 1;
+        }
         std::println("PASS: loadFromDirectory (GKK + WG + VR + ATOM + EIGEN)");
     }
 
@@ -129,6 +143,11 @@ auto main() -> int {
         try { (void)h.gkk(); }
         catch (const std::runtime_error&) { threw = true; }
         if (!threw) { std::println("FAIL: gkk() should throw when not loaded"); return 1; }
+
+        threw = false;
+        try { (void)h.lattice(); }
+        catch (const std::runtime_error&) { threw = true; }
+        if (!threw) { std::println("FAIL: lattice() should throw when not loaded"); return 1; }
 
         threw = false;
         try { (void)h.wg(); }

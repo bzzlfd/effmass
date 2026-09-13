@@ -152,6 +152,7 @@ struct HessHPsi {
         auto hasATOM()  const -> bool { return atom_.has_value(); }
         auto hasEIGEN() const -> bool { return eigen_.has_value(); }
         auto hasOCC()   const -> bool { return occ_.has_value(); }
+        auto hasLattice() const -> bool { return canonical_lattice_.has_value(); }
 
         // --- owned data access (throws if not loaded) ---
         auto gkk()    const -> GKK&;
@@ -161,6 +162,15 @@ struct HessHPsi {
         auto atom()   const -> const ATOM&;
         auto eigen()  const -> const EIGEN&;
         auto occ()    const -> const OCC&;
+        auto lattice() const -> const Lattice&;
+
+        /// Cell volume Ω (Bohr³) from the canonical lattice — the plane-wave metric
+        /// factor: ⟨G|G'⟩ = Ω·δ_GG', so the wavefunction inner product is
+        /// ⟨a|b⟩ = Ω·Σ_ig conj(a[ig])·b[ig] (a raw coefficient sum × Ω).
+        /// Normalized file wavefunctions satisfy ⟨ψ|ψ⟩ = 1; the raw sum alone
+        /// (the discrete norm² ν) is 1/Ω ≠ 1.
+        auto cellVolume() const -> double;
+
         auto ncpp(int atomic_number) const -> const NCPP&;
         auto betaqTables(int atomic_number) const -> const BetaqTables&;
         auto dbetaqTables(int atomic_number) const -> const DBetaqTables&;
