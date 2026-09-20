@@ -393,9 +393,10 @@ data[state][i][j][k] = file_data[state][node][ii]
 
 ### nstate 说明
 
-- **nstate 字段**：早期版本的文件格式字段，表示数据文件中存储的"状态"数。实际使用中，当存在第二个自旋时，数据位于独立的 `OUT.RHO_2` 文件中（而非在同一文件中增加 state）。
+- **nstate 字段**：表示数据文件中存储的"状态"数。实际使用中，当存在第二个自旋时，数据位于独立的 `OUT.RHO_2` 文件中（而非在同一文件中增加 state），因此 `nstate` 一般为 1。
 - 旧格式文件不含此字段（record 长度为 16 字节 = 4 ints），此时 `nstate = 1`。
-- 新格式文件含此字段（record 长度为 20 字节 = 5 ints）。
+- 新格式文件含此字段（record 长度为 20 字节 = 5 ints），即带 `nstate` 的是新格式。
+- **格式来源**：双格式分支移植自参考读取器 `reference/input_vr.f90`（先按 5 int 读取，IOSTAT 失败后回退 4 int 并置 `nstate = 1`；C++ 改用 record 长度标记区分，避免 rewind）。仓库内 `docs/reference/convert_wg2rho/convert_wg2rho.f90` 是 5 int 格式的实际写入方。主程序生成的 `OUT.RHO`（含 `test/data_scf/OUT.RHO`）均为 4 int 旧格式。
 
 ## atom.config
 
