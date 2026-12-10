@@ -208,6 +208,18 @@ struct HessHPsi {
             int ng_{0};
             int n1_{0}, n2_{0}, n3_{0};             // FFT grid dimensions
 
+            // Reused by operator(): one canonical-grid FFT buffer plus the
+            // per-G nonlocal intermediates. Sized once in the constructor;
+            // mutable because operator() is const. A Callable is not reentrant
+            // (same restriction as its other mutable caches).
+            struct Workspace {
+                std::vector<std::complex<double>> fft_grid;
+                std::vector<std::complex<double>> psi_rot;
+                std::vector<std::complex<double>> vnl_acc_rot;
+                std::vector<double> beta_ylm;
+            };
+            mutable Workspace workspace_;
+
             // Ylm — cached Y_lm(theta, phi) for bound k-point.
             // Pre-allocated to parent_->ng_max_ via Engine::reserveNg() so that
             // set_ikpt() can switch k-points without heap reallocation.

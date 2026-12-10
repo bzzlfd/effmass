@@ -23,6 +23,21 @@ Hamiltonian::Callable::Callable(const Hamiltonian* parent, int ikpt)
     n2_ = parent_->canonical_fft_grid_->n2;
     n3_ = parent_->canonical_fft_grid_->n3;
 
+    // operator() is called repeatedly for bands and iterative solvers. Keep
+    // its large temporary arrays alive for the Callable's lifetime instead of
+    // allocating them on every action.
+    auto grid_size = static_cast<std::size_t>(n1_)
+                   * static_cast<std::size_t>(n2_)
+                   * static_cast<std::size_t>(n3_);
+    workspace_.fft_grid.resize(grid_size);
+
+    if (parent_->psp_features_ & static_cast<std::uint64_t>(PSPFeature::Nonlocal)) {
+        auto ng_max = static_cast<std::size_t>(parent_->ng_max_);
+        workspace_.psi_rot.resize(ng_max);
+        workspace_.vnl_acc_rot.resize(ng_max);
+        workspace_.beta_ylm.resize(ng_max);
+    }
+
     // Validate NCPP and BetaqTables for all element types.
     // Catches missing/broken element data at construction time, so operator()
     // can use bare access without try/catch noise.
@@ -204,8 +219,8 @@ void Hamiltonian::Callable::operator()(
     //  4. FFT R2G  (real-space grid → plane-wave coefficients)
     //  5. Extract the relevant G-vector coefficients into hpsi
     // ---------------------------------------------------------------------------
-    auto n123 = static_cast<std::size_t>(n1_) * n2_ * n3_;
-    std::vector<std::complex<double>> grid(n123, 0.0);
+    auto& grid = workspace_.fft_grid;
+    std::fill(grid.begin(), grid.end(), std::complex<double>{});
 
     for (int ig = 0; ig < ng_; ++ig) {
         auto i = ((kv.g_idx[ig].x % n1_) + n1_) % n1_;
@@ -296,9 +311,17 @@ void Hamiltonian::Callable::operator()(
     //      vnl_acc_rot  — per-G Σ_{l,m} (β·Y_lm)·λ·inner  (output side;
     //                     zeroed per atom, folded back once per atom)
     auto ng_sz = static_cast<std::size_t>(ng_);
-    std::vector<std::complex<double>> psi_rot(ng_sz);
-    std::vector<std::complex<double>> vnl_acc_rot(ng_sz);
-    std::vector<double> beta_ylm_buf(ng_sz);
+    if (workspace_.psi_rot.size() < ng_sz
+        || workspace_.vnl_acc_rot.size() < ng_sz
+        || workspace_.beta_ylm.size() < ng_sz) {
+        throw std::runtime_error(
+            std::format("H|psi>: nonlocal workspace too small for ng={} "
+                        "(allocated from ng_max={})",
+                        ng_, parent_->ng_max_));
+    }
+    auto& psi_rot = workspace_.psi_rot;
+    auto& vnl_acc_rot = workspace_.vnl_acc_rot;
+    auto& beta_ylm_buf = workspace_.beta_ylm;
 
 #if HPSI_DEBUG >= 1
     double dbg_e_nl = 0.0;

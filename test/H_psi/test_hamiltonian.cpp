@@ -232,6 +232,23 @@ auto main() -> int {
         std::vector<std::complex<double>> hpsi(static_cast<std::size_t>(ng), {0.0, 0.0});
         c(psi, hpsi);
 
+        // Callable-owned workspaces must be reset between repeated actions.
+        auto first_hpsi = hpsi;
+        std::fill(hpsi.begin(), hpsi.end(), std::complex<double>{});
+        c(psi, hpsi);
+        double max_repeat_delta = 0.0;
+        for (int ig = 0; ig < ng; ++ig)
+            max_repeat_delta = std::max(
+                max_repeat_delta,
+                std::abs(hpsi[static_cast<std::size_t>(ig)]
+                         - first_hpsi[static_cast<std::size_t>(ig)]));
+        if (max_repeat_delta > 1e-12) {
+            std::println("FAIL: repeated Callable action changed result (max delta {:.3e})",
+                         max_repeat_delta);
+            return 1;
+        }
+        std::println("PASS: repeated Callable action reuses clean workspace");
+
         // (c) a loadXxx after finalize unfinalizes → live Callable refuses
         h.loadVR("OUT.VR");
         threw = false;

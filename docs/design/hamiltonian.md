@@ -46,6 +46,8 @@ guard（`operator()` 入口检查 `current_ikpt() == ikpt_` 与数据代 `epoch_
 
 `FFT3D` plan 在 `finalize()` 中由 canonical FFT 网格维度构造，存储在 Hamiltonian 的 `fft_` 成员中。`Callable::operator()` 通过 `*parent_->fft_` 引用缓存的 plan，避免每次调用时重新分配内部的 `scratch_` vector。
 
+`Callable` 自身还持有一组从 canonical FFT 网格尺寸和非局域投影的 `ng_max` 构造的工作区：完整 FFT 网格、`psi_rot`、`vnl_acc_rot` 与 `beta_ylm`。因此重复处理不同 band 时不再逐次申请/释放这些数组；每次调用只重置 FFT 网格和非局域累加器。工作区属于单个 `Callable`，同一个对象不可并发重入。
+
 
 ### 数据加载
 #### `.loadXxx()` — 逐步加载模式
