@@ -48,6 +48,8 @@ guard（`operator()` 入口检查 `current_ikpt() == ikpt_` 与数据代 `epoch_
 
 `Callable` 自身还持有一组从 canonical FFT 网格尺寸和非局域投影的 `ng_max` 构造的工作区：完整 FFT 网格、`psi_rot`、`vnl_acc_rot` 与 `beta_ylm`。因此重复处理不同 band 时不再逐次申请/释放这些数组；每次调用只重置 FFT 网格和非局域累加器。工作区属于单个 `Callable`，同一个对象不可并发重入。
 
+`Gradient::Callable` 采用相同的生命周期策略，按 `ng_max` 持有 `psi_rot`、三个方向的 `dvnl_acc_rot` 以及 `beta_ylm/gx/gy/gz` 实数表。它不持有 FFT 网格（局部势对 k 的导数为零）；每次 action 只清零本次请求方向的累加器。
+
 
 ### 数据加载
 #### `.loadXxx()` — 逐步加载模式

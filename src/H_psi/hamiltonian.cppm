@@ -285,6 +285,21 @@ struct HessHPsi {
                 int ng_{0};
                 int n1_{0}, n2_{0}, n3_{0};             // FFT grid dimensions
 
+                // Reused by operator(): the phase-rotated input and the three
+                // per-G Cartesian accumulators, plus their real intermediate
+                // tables. Sized once from ng_max; one Callable is not reentrant.
+                struct Workspace {
+                    std::vector<std::complex<double>> psi_rot;
+                    std::vector<std::complex<double>> dvnl_acc_rot_x;
+                    std::vector<std::complex<double>> dvnl_acc_rot_y;
+                    std::vector<std::complex<double>> dvnl_acc_rot_z;
+                    std::vector<double> beta_ylm;
+                    std::vector<double> gx;
+                    std::vector<double> gy;
+                    std::vector<double> gz;
+                };
+                mutable Workspace workspace_;
+
                 // Ylm engine and lazy data caches (shared across directions)
                 mutable std::optional<RealSphericalHarmonicsEngine> engine_;
                 mutable RealSphericalHarmonicsData ylm_data_;

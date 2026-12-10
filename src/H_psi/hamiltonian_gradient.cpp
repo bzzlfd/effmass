@@ -32,6 +32,19 @@ Hamiltonian::Gradient::Callable::Callable(
     n2_ = parent_->canonical_fft_grid_->n2;
     n3_ = parent_->canonical_fft_grid_->n3;
 
+    // Reuse the nonlocal intermediates across band and iterative-solver calls.
+    if (parent_->psp_features_ & static_cast<std::uint64_t>(PSPFeature::Nonlocal)) {
+        auto ng_max = static_cast<std::size_t>(parent_->ng_max_);
+        workspace_.psi_rot.resize(ng_max);
+        workspace_.dvnl_acc_rot_x.resize(ng_max);
+        workspace_.dvnl_acc_rot_y.resize(ng_max);
+        workspace_.dvnl_acc_rot_z.resize(ng_max);
+        workspace_.beta_ylm.resize(ng_max);
+        workspace_.gx.resize(ng_max);
+        workspace_.gy.resize(ng_max);
+        workspace_.gz.resize(ng_max);
+    }
+
     // Validate NCPP, BetaqTables, and DBetaqTables for all element types.
     // Catches missing/broken element data at construction time, so operator()
     // can use bare access without try/catch noise.
@@ -288,11 +301,27 @@ void Hamiltonian::Gradient::Callable::operator()(
     //      dvnl_acc_rot_x/y/z — per-G output side of direction α; zeroed
     //          per atom, folded back once per atom: out_α += S·dvnl_acc_rot_α
     auto ng_sz = static_cast<std::size_t>(ng_);
-    std::vector<std::complex<double>> psi_rot(ng_sz);
-    std::vector<std::complex<double>> dvnl_acc_rot_x(ng_sz),
-                                      dvnl_acc_rot_y(ng_sz),
-                                      dvnl_acc_rot_z(ng_sz);
-    std::vector<double> beta_ylm_buf(ng_sz), gx_buf(ng_sz), gy_buf(ng_sz), gz_buf(ng_sz);
+    if (workspace_.psi_rot.size() < ng_sz
+        || workspace_.dvnl_acc_rot_x.size() < ng_sz
+        || workspace_.dvnl_acc_rot_y.size() < ng_sz
+        || workspace_.dvnl_acc_rot_z.size() < ng_sz
+        || workspace_.beta_ylm.size() < ng_sz
+        || workspace_.gx.size() < ng_sz
+        || workspace_.gy.size() < ng_sz
+        || workspace_.gz.size() < ng_sz) {
+        throw std::runtime_error(
+            std::format("gradient H|psi>: nonlocal workspace too small for ng={} "
+                        "(allocated from ng_max={})",
+                        ng_, parent_->ng_max_));
+    }
+    auto& psi_rot = workspace_.psi_rot;
+    auto& dvnl_acc_rot_x = workspace_.dvnl_acc_rot_x;
+    auto& dvnl_acc_rot_y = workspace_.dvnl_acc_rot_y;
+    auto& dvnl_acc_rot_z = workspace_.dvnl_acc_rot_z;
+    auto& beta_ylm_buf = workspace_.beta_ylm;
+    auto& gx_buf = workspace_.gx;
+    auto& gy_buf = workspace_.gy;
+    auto& gz_buf = workspace_.gz;
 
     for (auto&& type : atom.eachType()) {
         // β/β′ tables come from the cache built in set_ikpt()
@@ -323,9 +352,9 @@ void Hamiltonian::Gradient::Callable::operator()(
                     S.real() * p.imag() - S.imag() * p.real()
                 };
             }
-            std::fill(dvnl_acc_rot_x.begin(), dvnl_acc_rot_x.end(), 0.0);
-            std::fill(dvnl_acc_rot_y.begin(), dvnl_acc_rot_y.end(), 0.0);
-            std::fill(dvnl_acc_rot_z.begin(), dvnl_acc_rot_z.end(), 0.0);
+            if (need_x) std::fill_n(dvnl_acc_rot_x.begin(), ng_sz, std::complex<double>{});
+            if (need_y) std::fill_n(dvnl_acc_rot_y.begin(), ng_sz, std::complex<double>{});
+            if (need_z) std::fill_n(dvnl_acc_rot_z.begin(), ng_sz, std::complex<double>{});
 
             for (const auto& bc : beta_cache) {
                 for (int m = -bc.l; m <= bc.l; ++m) {

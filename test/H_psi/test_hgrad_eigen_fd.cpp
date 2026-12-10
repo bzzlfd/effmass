@@ -190,6 +190,35 @@ auto main() -> int {
             std::vector<std::complex<double>> dz(static_cast<std::size_t>(ng), 0.0);
             grad_op(psi, GradHPsi{dx, dy, dz});
 
+            if (ikpt == test_kpts[0] && iband == test_bands[0]) {
+                const auto first_dx = dx;
+                const auto first_dy = dy;
+                const auto first_dz = dz;
+                std::fill(dx.begin(), dx.end(), std::complex<double>{});
+                std::fill(dy.begin(), dy.end(), std::complex<double>{});
+                std::fill(dz.begin(), dz.end(), std::complex<double>{});
+                grad_op(psi, GradHPsi{dx, dy, dz});
+
+                double max_repeat_delta = 0.0;
+                for (int ig = 0; ig < ng; ++ig) {
+                    max_repeat_delta = std::max({
+                        max_repeat_delta,
+                        std::abs(dx[static_cast<std::size_t>(ig)]
+                                 - first_dx[static_cast<std::size_t>(ig)]),
+                        std::abs(dy[static_cast<std::size_t>(ig)]
+                                 - first_dy[static_cast<std::size_t>(ig)]),
+                        std::abs(dz[static_cast<std::size_t>(ig)]
+                                 - first_dz[static_cast<std::size_t>(ig)])
+                    });
+                }
+                if (max_repeat_delta > 1e-12) {
+                    std::println("ERROR: repeated Gradient action changed result (max delta {:.3e})",
+                                 max_repeat_delta);
+                    return 1;
+                }
+                std::println("PASS: repeated Gradient action reuses clean workspace");
+            }
+
             // --- b1. Rayleigh check: verify H|ψ⟩ = ε|ψ⟩ for this dataset ---
             double e_file = eigen[iband, ikpt];
             double e_rayleigh = e_file;  // default: assume exact match
